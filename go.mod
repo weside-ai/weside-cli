@@ -2,7 +2,7 @@ module github.com/weside-ai/weside-cli
 
 go 1.26.7
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	charm.land/glamour/v2 v2.1.0
