@@ -645,3 +645,77 @@ func TestSendChat_IgnoresTheUserMessageEcho(t *testing.T) {
 		t.Errorf("the cancel must name the TURN, not the user-message echo, got %v", got)
 	}
 }
+
+// dedupTestServer holds the event stream open (like a room whose companion
+// never answers) and answers the send with `postReply(sentKey)`.
+func dedupTestServer(t *testing.T, sse string, postReply func(sentKey string) string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/events") && r.Method == http.MethodGet:
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, sse)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+		case strings.HasSuffix(r.URL.Path, "/messages") && r.Method == http.MethodPost:
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			key, _ := body["client_message_id"].(string)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, postReply(key))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+}
+
+// TestSendChat_ContentDedupFailsAtOnce: a resend the server swallows as a
+// content duplicate returns the earlier message (another client_message_id)
+// and starts no turn. The CLI must fail right away, not wait on the stream.
+func TestSendChat_ContentDedupFailsAtOnce(t *testing.T) {
+	for name, earlierKey := range map[string]string{
+		"earlier key":  `"cli-earlier"`,
+		"earlier null": `null`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := dedupTestServer(t, "data: {\"type\":\"connected\"}\n\n", func(string) string {
+				return `{"id":"m-earlier","role":"user","client_message_id":` + earlierKey + `}`
+			})
+			defer srv.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := sendChat(ctx, api.NewClient(srv.URL, "token"), 1, "hi", abortBound{})
+			if err == nil || !strings.Contains(err.Error(), "same text was just sent") {
+				t.Fatalf("want the duplicate error, got %v", err)
+			}
+			if !strings.Contains(err.Error(), "m-earlier") {
+				t.Errorf("error should name the earlier message: %v", err)
+			}
+			if ctx.Err() != nil {
+				t.Errorf("sendChat waited until the deadline instead of failing at once")
+			}
+		})
+	}
+}
+
+// TestSendChat_ResendWithOwnKeyStillWaits: a normal resend echoes our own key
+// and goes on to read the companion's reply as before.
+func TestSendChat_ResendWithOwnKeyStillWaits(t *testing.T) {
+	sse := "data: {\"type\":\"connected\"}\n\n" +
+		"data: {\"type\":\"room_message_complete\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"awake now\"}]}}\n\n"
+	srv := dedupTestServer(t, sse, func(key string) string {
+		return `{"id":"m-new","role":"user","client_message_id":"` + key + `"}`
+	})
+	defer srv.Close()
+
+	out := captureStdout(t, func() error {
+		return sendChat(context.Background(), api.NewClient(srv.URL, "token"), 1, "hi", abortBound{})
+	})
+	if !strings.Contains(out, "awake now") {
+		t.Errorf("expected the reply, got %q", out)
+	}
+}

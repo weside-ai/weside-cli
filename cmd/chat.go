@@ -526,15 +526,31 @@ func cancelRoomTurn(ctx context.Context, client *api.Client, roomID int, turnID 
 // postMessage sends the user message to the room. The v2 endpoint returns the
 // persisted user message immediately; the companion's reply arrives over the
 // room event stream that sendChat is already reading.
+//
+// WA-3662: the server drops an identical text from the same sender within
+// 45 s (content dedup, weside-core `_find_content_dedup_hit`) and answers with
+// the EARLIER message, starting no turn. Waiting on the stream then only ends
+// at the caller's timeout. The send carries a fresh client_message_id every
+// time, so a response echoing a different key (or null) is that earlier row.
+// A response without the key at all is treated as a normal send.
 func postMessage(ctx context.Context, client *api.Client, roomID int, content string) error {
+	clientMessageID := newClientMessageID()
 	body := map[string]any{
 		"content":           content,
-		"client_message_id": newClientMessageID(),
+		"client_message_id": clientMessageID,
 		"stream":            true,
 	}
 	var result map[string]any
 	if err := client.Post(ctx, fmt.Sprintf("/rooms/%d/messages", roomID), body, &result); err != nil {
 		return fmt.Errorf("sending message: %w", err)
+	}
+	if echoed, present := result["client_message_id"]; present {
+		if s, _ := echoed.(string); s != clientMessageID {
+			earlier, _ := result["id"].(string)
+			return fmt.Errorf("the same text was just sent (message %s): the server dropped this send "+
+				"as a duplicate and starts no new reply; if the companion is asleep, wake it with "+
+				"`weside companions wake`, or change the text", earlier)
+		}
 	}
 	return nil
 }
