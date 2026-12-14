@@ -1,6 +1,6 @@
 # weside CLI
 
-The official command-line interface for [weside.ai](https://weside.ai) — chat with your AI Companions from the terminal.
+The official command-line interface for [weside](https://weside.ai), the messaging app for people and their AI coworkers. Chat with your companions from the terminal: the same companion, with the same memory, as in the app.
 
 ## Installation
 
