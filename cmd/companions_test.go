@@ -341,9 +341,10 @@ func TestReadSystemPromptFromFileMissing(t *testing.T) {
 	}
 }
 
-// TestUpdateIsPublishedBodyContract verifies the sparse-PATCH behaviour for
-// the three is_published states: --publish sets true, --unpublish sets false,
-// neither flag = key absent from body.
+// TestUpdateIsPublishedBodyContract verifies the publish states: --publish
+// confirms the companion's current texts through PUT …/publication and never
+// sends is_published=true in the PATCH (the server refuses it, WA-3724);
+// --unpublish sets false in the PATCH; neither flag = key absent from body.
 func TestUpdateIsPublishedBodyContract(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -351,25 +352,32 @@ func TestUpdateIsPublishedBodyContract(t *testing.T) {
 		unpublish   bool
 		wantPresent bool
 		wantValue   any
+		wantPut     bool
 	}{
-		{"--publish sets true", true, false, true, true},
-		{"--unpublish sets false", false, true, true, false},
-		{"neither: key absent", false, false, false, nil},
+		{"--publish confirms through PUT", true, false, false, nil, true},
+		{"--unpublish sets false", false, true, true, false, false},
+		{"neither: key absent", false, false, false, nil, false},
 	}
 
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			var gotBody map[string]any
+			var gotBody, gotPut map[string]any
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/api/v1/companions":
-					w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/api/v1/companions":
 					_, _ = w.Write([]byte(companionListResponse("9", "TestBot")))
-				case "/api/v1/companions/9":
+				case r.URL.Path == "/api/v1/companions/9" && r.Method == http.MethodGet:
+					_, _ = w.Write([]byte(`{"id":9,"name":"TestBot","identity_version":4,"personality":"some personality","short_description":"A test companion"}`))
+				case r.URL.Path == "/api/v1/companions/9":
 					_ = json.NewDecoder(r.Body).Decode(&gotBody)
-					w.Header().Set("Content-Type", "application/json")
 					_, _ = w.Write([]byte(`{"id":9,"name":"TestBot"}`))
+				case r.URL.Path == "/api/v1/companions/9/publication" && r.Method == http.MethodPut:
+					_ = json.NewDecoder(r.Body).Decode(&gotPut)
+					_, _ = w.Write([]byte(`{"id":9,"name":"TestBot","is_published":true}`))
+				default:
+					w.WriteHeader(http.StatusNotFound)
 				}
 			}))
 			defer srv.Close()
@@ -380,9 +388,6 @@ func TestUpdateIsPublishedBodyContract(t *testing.T) {
 
 			compUpdatePublish = tc.publish
 			compUpdateUnpublish = tc.unpublish
-			// Provide at least one other field so body is not empty in the
-			// "neither" case; personality is always present in the body when
-			// the flag is Changed.
 			compUpdatePersonality = "some personality"
 
 			// Reset flags so Changed() reflects our manual assignments.
@@ -425,6 +430,20 @@ func TestUpdateIsPublishedBodyContract(t *testing.T) {
 			}
 			if present && gotBody["is_published"] != tc.wantValue {
 				t.Errorf("is_published = %v, want %v", gotBody["is_published"], tc.wantValue)
+			}
+			if !tc.wantPut && gotPut != nil {
+				t.Errorf("unexpected PUT …/publication: %v", gotPut)
+			}
+			if tc.wantPut {
+				want := map[string]any{"identity_version": float64(4), "personality": "some personality", "short_description": "A test companion"}
+				if len(gotPut) != len(want) {
+					t.Fatalf("PUT body = %v, want %v", gotPut, want)
+				}
+				for k, v := range want {
+					if gotPut[k] != v {
+						t.Errorf("PUT %s = %v, want %v", k, gotPut[k], v)
+					}
+				}
 			}
 		})
 	}
