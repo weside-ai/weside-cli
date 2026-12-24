@@ -2,10 +2,12 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 
 	"github.com/spf13/cobra"
+	"github.com/weside-ai/weside-cli/internal/api"
 	"github.com/weside-ai/weside-cli/internal/ui"
 )
 
@@ -333,6 +335,11 @@ var meExportCmd = &cobra.Command{
 	},
 }
 
+// deleteAccountInAppMessage is the whole answer when the backend asks for a
+// fresh sign-in; the button is named as in the app's account settings.
+const deleteAccountInAppMessage = "Deleting your account needs a fresh sign-in, and the CLI cannot do that. " +
+	"Open the weside app, go to your account settings and choose 'Delete account'. Nothing was deleted."
+
 var meDeactivateCmd = &cobra.Command{
 	Use:   "deactivate",
 	Short: "GDPR soft-delete your account (destructive)",
@@ -346,6 +353,9 @@ var meDeactivateCmd = &cobra.Command{
 		}
 		var result map[string]any
 		if err := client.Post(context.Background(), "/users/me/deactivate", nil, &result); err != nil {
+			if api.IsReauthRequired(err) {
+				return errors.New(deleteAccountInAppMessage) //nolint:staticcheck // full sentences for the person, not a wrapped error
+			}
 			return fmt.Errorf("deactivating: %w", err)
 		}
 		ui.PrintSuccess("Account deactivated.")
