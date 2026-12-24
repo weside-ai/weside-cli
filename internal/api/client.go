@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -68,6 +69,16 @@ func IsMFASessionConfirmationRequired(statusCode int, problemType string) bool {
 		}
 	}
 	return false
+}
+
+// IsReauthRequired reports whether err is the backend's 403 `reauth-required`:
+// the action needs a sign-in the person made within the last minutes.
+func IsReauthRequired(err error) bool {
+	var e *Error
+	if !errors.As(err, &e) || e.StatusCode != http.StatusForbidden {
+		return false
+	}
+	return e.Type == "reauth-required" || strings.HasSuffix(e.Type, "/reauth-required")
 }
 
 func (e *Error) Error() string {
