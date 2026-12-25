@@ -124,6 +124,7 @@ weside chat --stream -m "Tell me a story"
 | `weside provider presets` | List available regional presets |
 | `weside provider set <id>` | Set a regional or WESIDE provider preset (numeric ID) |
 | `weside provider byok <provider> [key] [--key-stdin]` | Bring Your Own Key |
+| `weside provider byok-delete --confirm` | Delete your own key and its settings; if it is in use, the account moves back to the standard model of its plan |
 
 ### Tools (MCP)
 
@@ -280,6 +281,10 @@ weside sandbox-secrets put api-key --value-stdin < /path/to/protected-key
 Stdin input removes one final LF/CRLF and preserves other whitespace. Existing key
 arguments and flags still work. Omitting both `--key` and `--key-stdin` on
 `byok-test`/`byok-discover` continues to reuse the stored key.
+
+`weside provider byok-delete --confirm` deletes the stored key with its provider, URL
+and models. If the key is in use, the account moves back to the standard model of its
+plan in the same step; another selected provider stays.
 
 ### Tools
 
