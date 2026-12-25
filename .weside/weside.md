@@ -54,14 +54,6 @@ The 'weside' Go CLI — public-facing user CLI for managing companions, chats, m
 - **Focus:** Content, positioning, brand, term-claiming, messaging pipeline
 - **In meetings:** vision
 
-### Rami — Sales / Business Development
-
-- **Companion ID:** 105
-- **Role(s):** `sales`
-- **Color:** yellow
-- **Focus:** Pipeline, enterprise deals, contract drafts
-- **In meetings:** (none configured)
-
 ### Lami — Legal / Compliance
 
 - **Companion ID:** 106
