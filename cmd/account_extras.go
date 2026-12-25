@@ -14,6 +14,8 @@ var (
 	byokTestModel    string
 	byokDiscoverProv string
 	byokDiscoverKey  string
+
+	byokDeleteConfirm bool
 )
 
 // provider byok-test — POST /data-residency/byok/test
@@ -102,6 +104,40 @@ var providerByokDiscoverCmd = &cobra.Command{
 	},
 }
 
+// provider byok-delete — DELETE /data-residency/byok-key
+var providerByokDeleteCmd = &cobra.Command{
+	Use:   "byok-delete --confirm",
+	Short: "Delete your own provider key and its settings",
+	Long: `Delete the stored own key together with its provider, URL and models.
+
+If the key is in use, the account moves back to the standard model of its plan
+in the same step. If the key is only stored and another provider is selected,
+that selection stays. The key cannot be restored; 'weside provider byok' adds
+a new one.`,
+	Args:         cobra.NoArgs,
+	SilenceUsage: true,
+	RunE: func(_ *cobra.Command, _ []string) error {
+		if !byokDeleteConfirm {
+			return fmt.Errorf("this deletes your own provider key for good — pass --confirm to proceed")
+		}
+		client, err := newAuthenticatedClient()
+		if err != nil {
+			return err
+		}
+
+		if err := client.Delete(context.Background(), "/data-residency/byok-key", nil); err != nil {
+			return fmt.Errorf("deleting the own key: %w", err)
+		}
+
+		if IsJSON() {
+			ui.PrintJSON(map[string]any{"deleted": true})
+			return nil
+		}
+		ui.PrintSuccess("Own key deleted. 'weside provider show' prints the model in use now.")
+		return nil
+	},
+}
+
 // config system — read public system-config flags
 var configSystemCmd = &cobra.Command{
 	Use:   "system [key]",
@@ -162,6 +198,9 @@ func init() {
 	providerByokDiscoverCmd.Flags().StringVar(&byokDiscoverProv, "provider", "", "BYOK provider slug")
 	providerByokDiscoverCmd.Flags().StringVar(&byokDiscoverKey, "key", "", "API key (omit to reuse stored key)")
 
+	providerByokDeleteCmd.Flags().BoolVar(&byokDeleteConfirm, "confirm", false, "confirm the deletion")
+
+	providerCmd.AddCommand(providerByokDeleteCmd)
 	providerCmd.AddCommand(providerByokTestCmd)
 	providerCmd.AddCommand(providerByokDiscoverCmd)
 	configCmd.AddCommand(configSystemCmd)
