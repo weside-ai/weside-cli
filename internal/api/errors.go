@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"net/http"
 	"net/url"
 )
 
@@ -21,10 +22,7 @@ func Endpoint(rawURL string) string {
 // was called instead of claiming the session expired: a dev `api_url` with a
 // prod token looks exactly like an expired session otherwise (WA-2694).
 func UnauthorizedError(rawURL string) error {
-	return fmt.Errorf(
-		"auth failed against %s (401): wrong --api-url / config api_url, or the session expired (run: weside auth login)",
-		Endpoint(rawURL),
-	)
+	return &Error{StatusCode: http.StatusUnauthorized, calledURL: rawURL}
 }
 
 // ConnectionError wraps a transport failure with the server that was called,

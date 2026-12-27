@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"net"
@@ -216,14 +217,21 @@ func oauthToken(supabaseURL, supabaseAnonKey string, form url.Values, label stri
 
 	resp, err := supabaseHTTPClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", label, err)
+		return nil, classify(ErrRenewalFailed, fmt.Errorf("%s: %w", label, err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		var errResp map[string]any
 		_ = json.NewDecoder(resp.Body).Decode(&errResp)
-		return nil, fmt.Errorf("%s failed (%d): %v", label, resp.StatusCode, errResp)
+		err := fmt.Errorf("%s failed (%d): %v", label, resp.StatusCode, errResp)
+		switch {
+		case resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests:
+			return nil, classify(ErrRenewalFailed, err)
+		case isGrantRefused(errResp):
+			return nil, classify(ErrLoginRequired, err)
+		}
+		return nil, err
 	}
 
 	var result PKCEResult
@@ -231,6 +239,21 @@ func oauthToken(supabaseURL, supabaseAnonKey string, form url.Values, label stri
 		return nil, fmt.Errorf("parsing %s response: %w", label, err)
 	}
 	return &result, nil
+}
+
+// isGrantRefused reports whether a token endpoint's error body says that the
+// grant itself is gone: RFC 6749's invalid_grant, or the code Supabase names a
+// spent, revoked or ended session with.
+func isGrantRefused(body map[string]any) bool {
+	if body["error"] == "invalid_grant" {
+		return true
+	}
+	switch body["error_code"] {
+	case "refresh_token_not_found", "refresh_token_already_used",
+		"session_not_found", "session_expired", "user_not_found", "user_banned":
+		return true
+	}
+	return false
 }
 
 // ExchangeCode exchanges an authorization code for tokens via the OAuth 2.1
@@ -256,6 +279,9 @@ func RefreshAccessToken(supabaseURL, supabaseAnonKey, clientID, refreshToken str
 		"client_id":     {clientID},
 	}
 	result, err := oauthToken(supabaseURL, supabaseAnonKey, form, "token refresh")
+	if errors.Is(err, ErrRenewalFailed) {
+		return nil, fmt.Errorf("%w — the stored login is kept; try again", err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w — please re-login with: weside auth login", err)
 	}

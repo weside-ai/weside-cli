@@ -3,10 +3,12 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/weside-ai/weside-cli/internal/api"
 )
@@ -161,5 +163,41 @@ func TestErrorMessage_OtherForbiddenKeepsDetail(t *testing.T) {
 	e := api.Error{StatusCode: 403, Type: "https://api.weside.ai/errors/mfa-required", Detail: "nope"}
 	if got := e.Error(); got != "API error 403: nope" {
 		t.Errorf("Error() = %q", got)
+	}
+}
+
+func TestErrorKeepsWhatACallerActsOn(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"type":"https://api.weside.ai/errors/taken","status":409,"detail":"taken","since":"noon"}`))
+	}))
+	defer srv.Close()
+	client := api.NewClient(srv.URL, "tok")
+	getErr := client.Get(context.Background(), "/x", nil)
+	_, streamErr := client.Subscribe(context.Background(), "/x")
+	for name, err := range map[string]error{"Get": getErr, "Subscribe": streamErr} {
+		var e *api.Error
+		if !errors.As(err, &e) {
+			t.Fatalf("%s: %v is no api.Error", name, err)
+		}
+		if !api.HasType(err, "taken") || api.HasType(err, "ken") || e.StatusCode != 409 ||
+			string(e.Extensions["since"]) != `"noon"` || e.RetryAfter != 7*time.Second {
+			t.Errorf("%s: %+v", name, e)
+		}
+	}
+}
+
+func TestIsSecondFactorRefusal(t *testing.T) {
+	for slug, want := range map[string]bool{
+		"mfa-client-unsupported":            true,
+		"mfa-session-confirmation-required": true,
+		"mfa-required":                      false, // the backend could not read the factor; that passes
+		"reauth-required":                   false,
+	} {
+		err := &api.Error{StatusCode: 403, Type: "https://api.weside.ai/errors/" + slug}
+		if got := api.IsSecondFactorRefusal(err); got != want {
+			t.Errorf("IsSecondFactorRefusal(%s) = %v", slug, got)
+		}
 	}
 }

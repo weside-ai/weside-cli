@@ -5,13 +5,12 @@ import (
 	"fmt"
 	"os"
 	"time"
+
+	"github.com/weside-ai/weside-cli/internal/filelock"
 )
 
 // lockPollInterval is how often lockFile retries a held lock.
 const lockPollInterval = 50 * time.Millisecond
-
-// errLockHeld is what tryLock returns when another holder owns the lock.
-var errLockHeld = errors.New("lock held")
 
 // lockFile takes an exclusive advisory lock on path (created with mode 0600),
 // polling until timeout. The lock belongs to the open file description, so two
@@ -24,14 +23,14 @@ func lockFile(path string, timeout time.Duration) (func(), error) {
 	}
 	deadline := time.Now().Add(timeout)
 	for {
-		err := tryLock(f)
+		err := filelock.TryLock(f)
 		if err == nil {
 			return func() {
-				_ = unlock(f)
+				_ = filelock.Unlock(f)
 				_ = f.Close()
 			}, nil
 		}
-		if !errors.Is(err, errLockHeld) {
+		if !errors.Is(err, filelock.ErrHeld) {
 			_ = f.Close()
 			return nil, fmt.Errorf("locking credentials: %w", err)
 		}

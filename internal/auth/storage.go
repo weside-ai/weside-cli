@@ -28,6 +28,27 @@ const resolveTimeout = 10 * time.Second
 // plus its token request (supabaseHTTPClient.Timeout), plus slack.
 var lockTimeout = resolveTimeout + supabaseHTTPClient.Timeout + 5*time.Second
 
+// ErrLoginRequired means: there is no login, or the server took it back. Nothing but
+// a new `weside auth login` helps.
+var ErrLoginRequired = errors.New("login required")
+
+// ErrRenewalFailed means: the session could not be renewed right now (network, 429,
+// 5xx). The stored login is untouched and a later try can succeed.
+var ErrRenewalFailed = errors.New("session not renewed")
+
+// classified gives an error one of the classes above for errors.Is and keeps
+// its text.
+type classified struct {
+	error
+	class error
+}
+
+func classify(class, err error) error { return classified{err, class} }
+
+func (c classified) Is(target error) bool { return target == c.class }
+
+func (c classified) Unwrap() error { return c.error }
+
 // Tokens holds the stored authentication tokens.
 type Tokens struct {
 	AccessToken  string `json:"access_token"`
@@ -161,7 +182,7 @@ func (s *Storage) Load() (*Tokens, error) {
 	data, err := os.ReadFile(s.filePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("not logged in to %s (run: weside auth login)", s.envLabel())
+			return nil, classify(ErrLoginRequired, fmt.Errorf("not logged in to %s (run: weside auth login)", s.envLabel()))
 		}
 		return nil, fmt.Errorf("reading tokens: %w", err)
 	}
@@ -172,7 +193,7 @@ func (s *Storage) Load() (*Tokens, error) {
 	}
 
 	if tokens.AccessToken == "" {
-		return nil, fmt.Errorf("no access token found for %s (run: weside auth login)", s.envLabel())
+		return nil, classify(ErrLoginRequired, fmt.Errorf("no access token found for %s (run: weside auth login)", s.envLabel()))
 	}
 
 	return &tokens, nil
@@ -203,7 +224,20 @@ func GetToken() (string, error) {
 		return token, nil
 	}
 	apiURL := config.APIURL()
-	return NewStorage(apiURL).freshAccessToken(apiURL)
+	return NewStorage(apiURL).freshAccessToken(apiURL, "")
+}
+
+// RenewToken returns a token other than rejected, one the backend answered 401
+// for before its exp: the stored one when another process has renewed the
+// session meanwhile, else a refreshed one. Of a revoked login only the token
+// endpoint can tell, so this is what turns such a 401 into ErrLoginRequired.
+// WESIDE_TOKEN cannot be renewed and is returned as is.
+func RenewToken(rejected string) (string, error) {
+	if token := os.Getenv("WESIDE_TOKEN"); token != "" {
+		return token, nil
+	}
+	apiURL := config.APIURL()
+	return NewStorage(apiURL).freshAccessToken(apiURL, rejected)
 }
 
 // freshAccessToken returns the stored access token, refreshing it when it
@@ -214,13 +248,14 @@ func GetToken() (string, error) {
 // and this call returns that instead of spending the old refresh token again
 // (pinned by TestGetTokenConcurrentGoroutinesRefreshOnce and
 // TestGetTokenTwoProcessesRefreshOnce). On a failed refresh the file is left
-// as it was.
-func (s *Storage) freshAccessToken(apiURL string) (string, error) {
+// as it was. A stored token equal to rejected (RenewToken) counts as expired.
+func (s *Storage) freshAccessToken(apiURL, rejected string) (string, error) {
+	stale := func(token string) bool { return token == rejected || needsRefresh(token) }
 	tokens, err := s.Load()
 	if err != nil {
 		return "", err
 	}
-	if !needsRefresh(tokens.AccessToken) {
+	if !stale(tokens.AccessToken) {
 		return tokens.AccessToken, nil
 	}
 
@@ -234,11 +269,11 @@ func (s *Storage) freshAccessToken(apiURL string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !needsRefresh(tokens.AccessToken) {
+	if !stale(tokens.AccessToken) {
 		return tokens.AccessToken, nil
 	}
 	if tokens.RefreshToken == "" {
-		return "", errors.New("session expired and no refresh token stored — please re-login with: weside auth login")
+		return "", classify(ErrLoginRequired, errors.New("session expired and no refresh token stored — please re-login with: weside auth login"))
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
@@ -251,7 +286,7 @@ func (s *Storage) freshAccessToken(apiURL string) (string, error) {
 		// The hardcoded fallback is production's Supabase. A session issued
 		// for another backend must not send its refresh token there
 		// (pinned by TestGetTokenFallbackConfigRefusesRefreshForOtherBackend).
-		return "", fmt.Errorf("could not resolve the auth config of %s (%w) — session not refreshed; retry, or run: weside config refresh-auth", apiURL, resolved.FetchError)
+		return "", classify(ErrRenewalFailed, fmt.Errorf("could not resolve the auth config of %s (%w) — session not refreshed; retry, or run: weside config refresh-auth", apiURL, resolved.FetchError))
 	}
 	cfg := resolved.Config
 	result, err := RefreshAccessToken(cfg.SupabaseURL, cfg.SupabaseAnonKey, cfg.OAuthClientID, tokens.RefreshToken)

@@ -10,6 +10,8 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -40,6 +42,41 @@ type Error struct {
 	Type       string `json:"type"`
 	Detail     string `json:"detail"`
 	Message    string `json:"message"`
+
+	// Extensions are all members of the body, for the few errors whose own
+	// ones a caller needs (RFC 9457 § 3.2).
+	Extensions map[string]json.RawMessage `json:"-"`
+	// RetryAfter is the server's Retry-After in seconds form, else 0.
+	RetryAfter time.Duration `json:"-"`
+
+	// calledURL is set for a 401 only: its message names the server.
+	calledURL string
+}
+
+// errorOf reads the error a response >= 400 stands for.
+func errorOf(resp *http.Response) *Error {
+	e := &Error{}
+	if body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20)); err == nil {
+		_ = json.Unmarshal(body, e)
+		_ = json.Unmarshal(body, &e.Extensions)
+	}
+	e.StatusCode, e.Status = resp.StatusCode, resp.Status
+	if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 {
+		e.RetryAfter = time.Duration(s) * time.Second
+	}
+	return e
+}
+
+// HasType reports whether err is an API error of one of these problem types,
+// given as the last part of their URI.
+func HasType(err error, slugs ...string) bool {
+	var e *Error
+	if !errors.As(err, &e) {
+		return false
+	}
+	return slices.ContainsFunc(slugs, func(slug string) bool {
+		return e.Type == slug || strings.HasSuffix(e.Type, "/"+slug)
+	})
 }
 
 // MFASessionConfirmationSlugs are the problem-type slugs of the backend's 403
@@ -63,12 +100,17 @@ func IsMFASessionConfirmationRequired(statusCode int, problemType string) bool {
 	if statusCode != http.StatusForbidden {
 		return false
 	}
-	for _, slug := range MFASessionConfirmationSlugs {
-		if problemType == slug || strings.HasSuffix(problemType, "/"+slug) {
-			return true
-		}
-	}
-	return false
+	return HasType(&Error{Type: problemType}, MFASessionConfirmationSlugs...)
+}
+
+// IsSecondFactorRefusal reports whether err is a 403 that this login can never
+// get past, because the account's second factor guards the call. `mfa-required`
+// is none for a CLI session: the backend answers it when it could not read the
+// factor, which passes.
+func IsSecondFactorRefusal(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.StatusCode == http.StatusForbidden &&
+		(HasType(err, "mfa-client-unsupported") || HasType(err, MFASessionConfirmationSlugs...))
 }
 
 // IsReauthRequired reports whether err is the backend's 403 `reauth-required`:
@@ -78,10 +120,16 @@ func IsReauthRequired(err error) bool {
 	if !errors.As(err, &e) || e.StatusCode != http.StatusForbidden {
 		return false
 	}
-	return e.Type == "reauth-required" || strings.HasSuffix(e.Type, "/reauth-required")
+	return HasType(err, "reauth-required")
 }
 
 func (e *Error) Error() string {
+	if e.calledURL != "" {
+		return fmt.Sprintf(
+			"auth failed against %s (401): wrong --api-url / config api_url, or the session expired (run: weside auth login)",
+			Endpoint(e.calledURL),
+		)
+	}
 	// Before Detail: the backend's detail tells an app user to confirm in the
 	// app, which is the wrong instruction for a CLI session.
 	if IsMFASessionConfirmationRequired(e.StatusCode, e.Type) {
@@ -130,13 +178,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, result any) 
 	}
 
 	if resp.StatusCode >= 400 {
-		var apiErr Error
-		apiErr.StatusCode = resp.StatusCode
-		apiErr.Status = resp.Status
-		if decErr := json.NewDecoder(resp.Body).Decode(&apiErr); decErr != nil {
-			return &apiErr
-		}
-		return &apiErr
+		return errorOf(resp)
 	}
 
 	if result != nil {
@@ -177,7 +219,8 @@ func (c *Client) Delete(ctx context.Context, path string, result any) error {
 // raw response for the caller to read. Unlike DoRaw, it uses an http.Client
 // without a timeout — an SSE subscription outlives the 30 s request timeout
 // of c.HTTPClient, and the connection stays open until the server closes the
-// stream or the caller cancels ctx.
+// stream or the caller cancels ctx. A connection that died without a word is
+// never noticed here: a long-lived caller needs a watchdog of its own.
 func (c *Client) Subscribe(ctx context.Context, path string) (*http.Response, error) {
 	url := c.BaseURL + path
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
@@ -191,18 +234,14 @@ func (c *Client) Subscribe(ctx context.Context, path string) (*http.Response, er
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
 
-	resp, err := (&http.Client{}).Do(req)
+	resp, err := (&http.Client{Transport: c.HTTPClient.Transport}).Do(req)
 	if err != nil {
 		return nil, ConnectionError(c.BaseURL, err)
 	}
 
 	if resp.StatusCode >= 400 {
 		defer func() { _ = resp.Body.Close() }()
-		var apiErr Error
-		apiErr.StatusCode = resp.StatusCode
-		apiErr.Status = resp.Status
-		_ = json.NewDecoder(resp.Body).Decode(&apiErr)
-		return nil, &apiErr
+		return nil, errorOf(resp)
 	}
 
 	return resp, nil
@@ -238,11 +277,7 @@ func (c *Client) DoRaw(ctx context.Context, method, path string, body any) (*htt
 
 	if resp.StatusCode >= 400 {
 		defer func() { _ = resp.Body.Close() }()
-		var apiErr Error
-		apiErr.StatusCode = resp.StatusCode
-		apiErr.Status = resp.Status
-		_ = json.NewDecoder(resp.Body).Decode(&apiErr)
-		return nil, &apiErr
+		return nil, errorOf(resp)
 	}
 
 	return resp, nil
@@ -282,11 +317,7 @@ func (c *Client) DoRawNoTimeout(ctx context.Context, method, path string, body a
 
 	if resp.StatusCode >= 400 {
 		defer func() { _ = resp.Body.Close() }()
-		var apiErr Error
-		apiErr.StatusCode = resp.StatusCode
-		apiErr.Status = resp.Status
-		_ = json.NewDecoder(resp.Body).Decode(&apiErr)
-		return nil, &apiErr
+		return nil, errorOf(resp)
 	}
 
 	return resp, nil
@@ -329,11 +360,7 @@ func (c *Client) stream(ctx context.Context, method, path string, body io.Reader
 		return UnauthorizedError(c.BaseURL)
 	}
 	if resp.StatusCode >= 400 {
-		apiErr := Error{StatusCode: resp.StatusCode, Status: resp.Status}
-		if decErr := json.NewDecoder(resp.Body).Decode(&apiErr); decErr != nil {
-			return &apiErr
-		}
-		return &apiErr
+		return errorOf(resp)
 	}
 	if result != nil {
 		if err := json.NewDecoder(resp.Body).Decode(result); err != nil {
@@ -401,11 +428,7 @@ func (c *Client) PostMultipart(
 		return UnauthorizedError(c.BaseURL)
 	}
 	if resp.StatusCode >= 400 {
-		apiErr := Error{StatusCode: resp.StatusCode, Status: resp.Status}
-		if decErr := json.NewDecoder(resp.Body).Decode(&apiErr); decErr != nil {
-			return &apiErr
-		}
-		return &apiErr
+		return errorOf(resp)
 	}
 	if result != nil {
 		if err := json.NewDecoder(resp.Body).Decode(result); err != nil {

@@ -1,6 +1,6 @@
 //go:build windows
 
-package auth
+package filelock
 
 import (
 	"errors"
@@ -9,16 +9,18 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func tryLock(f *os.File) error {
+// TryLock locks f, or returns ErrHeld without waiting.
+func TryLock(f *os.File) error {
 	ol := new(windows.Overlapped)
 	err := windows.LockFileEx(windows.Handle(f.Fd()),
 		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, ol)
 	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
-		return errLockHeld
+		return ErrHeld
 	}
 	return err
 }
 
-func unlock(f *os.File) error {
+// Unlock releases a lock TryLock took.
+func Unlock(f *os.File) error {
 	return windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, new(windows.Overlapped))
 }
