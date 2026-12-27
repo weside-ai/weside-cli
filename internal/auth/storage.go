@@ -130,15 +130,29 @@ func (s *Storage) SetFilePath(path string) {
 	s.filePath = path
 }
 
-// Save stores tokens to the filesystem with mode 0600. It writes a temp file in
+// Save stores the tokens of a login. It waits for a renewal under way, whose
+// result would else replace them.
+func (s *Storage) Save(tokens *Tokens) error {
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return s.write(tokens)
+}
+
+// lock takes the lock every change of the credentials runs under.
+func (s *Storage) lock() (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
+		return nil, fmt.Errorf("creating config dir: %w", err)
+	}
+	return lockFile(s.filePath+".lock", lockTimeout)
+}
+
+// write stores tokens to the filesystem with mode 0600. It writes a temp file in
 // the same directory and renames it over the old one, so a reader never sees a
 // half-written pair.
-func (s *Storage) Save(tokens *Tokens) error {
-	dir := filepath.Dir(s.filePath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("creating config dir: %w", err)
-	}
-
+func (s *Storage) write(tokens *Tokens) error {
 	data, err := json.MarshalIndent(tokens, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshaling tokens: %w", err)
@@ -206,8 +220,14 @@ func (s *Storage) envLabel() string {
 	return s.env
 }
 
-// Delete removes stored tokens.
+// Delete removes stored tokens. It waits for a renewal under way, which would
+// else bring them back.
 func (s *Storage) Delete() error {
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if err := os.Remove(s.filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("removing tokens: %w", err)
 	}
@@ -259,7 +279,7 @@ func (s *Storage) freshAccessToken(apiURL, rejected string) (string, error) {
 		return tokens.AccessToken, nil
 	}
 
-	unlock, err := lockFile(s.filePath+".lock", lockTimeout)
+	unlock, err := s.lock()
 	if err != nil {
 		return "", err
 	}
@@ -290,6 +310,13 @@ func (s *Storage) freshAccessToken(apiURL, rejected string) (string, error) {
 	}
 	cfg := resolved.Config
 	result, err := RefreshAccessToken(cfg.SupabaseURL, cfg.SupabaseAnonKey, cfg.OAuthClientID, tokens.RefreshToken)
+	// A CLI from before the lock covered login and logout may have changed the
+	// file meanwhile. Then this result, a refusal too, is of a login that is gone.
+	if stored, loadErr := s.Load(); loadErr != nil {
+		return "", loadErr
+	} else if *stored != *tokens {
+		return stored.AccessToken, nil
+	}
 	if err != nil {
 		return "", err
 	}
@@ -301,7 +328,7 @@ func (s *Storage) freshAccessToken(apiURL, rejected string) (string, error) {
 		// The server may keep the refresh token unrotated (RFC 6749 § 6).
 		rotated.RefreshToken = tokens.RefreshToken
 	}
-	if err := s.Save(rotated); err != nil {
+	if err := s.write(rotated); err != nil {
 		return "", fmt.Errorf("saving refreshed session: %w", err)
 	}
 	return rotated.AccessToken, nil
