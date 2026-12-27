@@ -158,7 +158,7 @@ For the crew of coding agents the [we Plugin](https://github.com/weside-ai/claud
 
 | Command | Description |
 |---------|-------------|
-| `weside crew serve <circle-id>` | Carry the crew's local document to weside and bring the board and its entries back; runs until it is stopped or the CLI is updated (`--state-dir <dir>`) |
+| `weside crew serve <circle-id>` | Carry the crew's local document to weside and bring the board and its entries back; runs until it is stopped, the CLI is updated or the API URL changes (`--state-dir <dir>`) |
 | `weside crew state <circle-id>` | Show the board as weside has it |
 | `weside crew move <circle-id>` | Give the board to this machine; asks first (`--yes` skips the question) |
 

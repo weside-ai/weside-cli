@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestEnsureID(t *testing.T) {
+func TestPrepareID(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "crew", "document_id")
 	if _, err := readID(path); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("readID() = %v; a missing file is no unreadable one", err)
@@ -19,13 +19,22 @@ func TestEnsureID(t *testing.T) {
 	var wg sync.WaitGroup
 	ids := make([]string, 8)
 	for i := range ids {
-		wg.Go(func() { ids[i], _ = EnsureID(path) })
+		wg.Go(func() { ids[i], _ = PrepareID(path) })
 	}
 	wg.Wait()
 	for _, id := range ids {
 		if id == "" || id != ids[0] {
 			t.Fatalf("ids = %v", ids)
 		}
+	}
+	if _, err := readID(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the id is in place before the move: %v", err)
+	}
+	if again, err := PrepareID(path); err != nil || again != ids[0] {
+		t.Errorf("a repeat takes %q, %v", again, err)
+	}
+	if err := WriteID(path, ids[0]); err != nil {
+		t.Fatal(err)
 	}
 	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("mode %v, %v", info.Mode(), err)
@@ -34,17 +43,14 @@ func TestEnsureID(t *testing.T) {
 		t.Errorf("%d files left behind", len(left)-1)
 	}
 
-	if err := os.WriteFile(path, []byte("no id!\n"), 0o600); err != nil {
+	// One that cannot be read may hold a good id: nothing is made in its place.
+	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readID(path); !errors.Is(err, ErrNoID) {
-		t.Fatalf("readID() = %v, want ErrNoID", err)
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	id, err := EnsureID(path)
-	if err != nil || id == ids[0] || !idForm.MatchString(id) {
-		t.Fatalf("EnsureID() = %q, %v", id, err)
-	}
-	if again, err := readID(path); err != nil || again != id {
-		t.Errorf("the file holds %q, %v", again, err)
+	if id, err := PrepareID(path); err == nil {
+		t.Errorf("PrepareID() = %q for an unreadable file", id)
 	}
 }

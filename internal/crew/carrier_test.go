@@ -2,6 +2,7 @@ package crew
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/weside-ai/weside-cli/internal/api"
 )
 
 func TestChangeHeartbeatRestartAndResync(t *testing.T) {
@@ -250,6 +253,34 @@ func TestFinalAnswers(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A login saved while the old one is being refused is not overlooked.
+func TestLoginDuringTheRefusalIsTaken(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.write(w.newDoc(session("a", "busy")))
+		refused := 0
+		connect := w.opts.Connect
+		w.opts.Connect = func() (*api.Client, error) {
+			client, err := connect()
+			if err != nil {
+				refused++
+				if refused == 1 {
+					w.with(func() { w.authFail = nil })
+					w.login()
+				}
+			}
+			return client, err
+		}
+		w.start()
+		w.with(func() {
+			w.authFail = func() (*http.Response, error) { return reply(400, map[string]any{"error": "invalid_grant"}), nil }
+		})
+		w.pass(2 * time.Hour)
+		if b := w.boardFile(); refused != 1 || !b.Reachable || b.Reason != nil {
+			t.Errorf("%d refusals, reachable %v, reason %+v", refused, b.Reachable, b.Reason)
+		}
+	})
 }
 
 type timeoutError struct{ error }
@@ -956,4 +987,258 @@ func TestOneCarrierPerCircle(t *testing.T) {
 		}
 		synctest.Wait()
 	})
+}
+
+// What weside keeps because its source was not read at a full batch still goes
+// once that source is read again.
+func TestFullBatchRemembersWhatItCouldNotSee(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.write(w.newDoc(session("a", "busy"), session("b", "busy")))
+		w.start()
+		w.stop()
+		d := w.newDoc()
+		d["sources"].(map[string]any)["claude"] = map[string]any{"collected_at": nil, "every_s": 60, "read": false, "gap": "failed"}
+		w.write(d)
+		w.pass(time.Minute)
+		w.start()
+		w.pass(time.Minute)
+		if len(w.items) != 2 {
+			t.Fatalf("weside holds %d items, want 2", len(w.items))
+		}
+		w.write(w.newDoc(session("a", "busy")))
+		w.pass(16 * time.Second)
+		if len(w.items) != 1 {
+			t.Errorf("an ended session stays on the board: %v", w.items)
+		}
+	})
+}
+
+func TestEntryOfAnotherIDIsStoppedBeforeAnythingIsStored(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.must(os.MkdirAll(w.files.entries(), 0o700))
+		w.must(os.WriteFile(w.files.entry(entryA), []byte(`{"entry_id":"`+entryA+`","document_id":"lost-machine","moved_at":null}`), 0o600))
+		w.with(func() {
+			w.owner = ourID
+			w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+				if r.Method == http.MethodPost {
+					return problem(503, "service-unavailable", nil)
+				}
+				if strings.HasSuffix(r.URL.Path, "/stream") && exists(w.files.entry(entryA)) {
+					t.Error("the stream was opened while the entry could be applied")
+				}
+				return nil
+			}
+		})
+		w.write(w.newDoc(session("a", "busy")))
+		w.start()
+		w.pass(20 * time.Second)
+		if exists(w.files.entry(entryA)) || !exists(filepath.Join(w.files.stopped(), entryA+".json")) {
+			t.Error("an entry of another id can still be applied")
+		}
+	})
+}
+
+// A refused document goes out again when weside accepts something else.
+func TestRefusalEndsWithTheVersionThatMadeIt(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.write(w.newDoc(session("a", "busy")))
+		w.start()
+		w.with(func() {
+			sources := w.accepts["nested"].(map[string]any)
+			sources["sources"] = append(sources["sources"].([]string), "depth")
+			w.accepts["accepts_version"] = "v2"
+			w.intercept = func(_ *http.Request, body map[string]any) *http.Response {
+				if strings.Contains(mustJSON(body["sources"]), "depth") {
+					return problem(422, "validation-error", map[string]any{"place": "sources.claude", "field": "depth"})
+				}
+				return nil
+			}
+		})
+		w.pass(20 * time.Second)
+		d := w.newDoc(session("a", "idle"))
+		d["sources"].(map[string]any)["claude"].(map[string]any)["depth"] = 3
+		w.write(d)
+		w.pass(2 * time.Minute)
+		if b := w.boardFile(); b.Reason == nil || b.Reason.Code != reasonRefused {
+			t.Fatalf("reason = %+v", b.Reason)
+		}
+		w.with(func() { // the version before
+			sources := w.accepts["nested"].(map[string]any)
+			sources["sources"] = []string{"collected_at", "every_s", "read", "gap"}
+			w.accepts["accepts_version"] = "v1"
+		})
+		w.pass(time.Minute)
+		if w.items["session/a"]["facts"].(map[string]any)["state"] != "idle" || w.boardFile().Reason != nil {
+			t.Error("the document stays refused under a version that takes it")
+		}
+	})
+}
+
+func TestLanesHoldEachRowOnce(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.write(w.newDoc(session("a", "busy")))
+		w.start()
+		w.pass(20 * time.Second)
+		w.with(func() {
+			w.log = append(w.log,
+				map[string]any{"kind": "session", "key": "x", "op": "added", "after": map[string]any{}, "logged_at": stamp(time.Now())},
+				map[string]any{"kind": "member_state", "key": "ada", "op": "changed", "logged_at": stamp(time.Now())})
+			w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+				if strings.HasSuffix(r.URL.Path, "/state") {
+					return problem(503, "service-unavailable", nil)
+				}
+				return nil
+			}
+		})
+		w.pass(2 * time.Minute)
+		w.with(func() { w.intercept = nil })
+		w.pass(6 * time.Minute)
+		n := 0
+		for _, row := range w.boardFile().Changes {
+			if row["key"] == "x" {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("the lanes hold the row %d times", n)
+		}
+	})
+}
+
+func TestHeartbeatKeepsToThePause(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.write(w.newDoc(session("a", "busy")))
+		w.start()
+		w.pass(2 * time.Minute)
+		asked := 0
+		w.with(func() {
+			w.log = append(w.log, map[string]any{"kind": "marker", "key": "m", "op": "added", "after": map[string]any{}, "logged_at": stamp(time.Now())})
+			w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+				if !strings.HasSuffix(r.URL.Path, "/changes") {
+					return nil
+				}
+				asked++
+				resp := problem(429, "rate-limited", nil)
+				resp.Header.Set("Retry-After", "300")
+				return resp
+			}
+		})
+		w.pass(4 * time.Minute)
+		if asked != 1 {
+			t.Errorf("asked %d times within Retry-After", asked)
+		}
+		w.with(func() { w.intercept = nil })
+		w.pass(2 * time.Minute)
+		if b := w.boardFile(); b.cursor() != w.cursor() || !b.Reachable {
+			t.Errorf("cursor %s of %s, reachable %v", b.cursor(), w.cursor(), b.Reachable)
+		}
+	})
+}
+
+// While an update replaces the program there may be none for a while.
+func TestWaitsForTheNewProgram(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.opts.Binary = filepath.Join(t.TempDir(), "weside")
+		w.must(os.WriteFile(w.opts.Binary, []byte("one"), 0o600))
+		w.start()
+		w.must(os.Remove(w.opts.Binary))
+		w.pass(time.Minute)
+		if len(w.done) != 0 {
+			t.Fatal("ended with no program to start again")
+		}
+		w.must(os.WriteFile(w.opts.Binary, []byte("two"), 0o600))
+		w.pass(3 * time.Second)
+		if len(w.done) != 1 {
+			t.Error("still running after the update")
+		}
+	})
+}
+
+func TestNothingIsSentWithoutADocument(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.write(w.newDoc(session("a", "busy")))
+		w.start()
+		w.must(os.Remove(w.files.document()))
+		w.pass(3 * time.Second)
+		n := len(w.sent())
+		w.pass(time.Hour)
+		if got := len(w.sent()); got != n {
+			t.Errorf("%d batches after the document was deleted", got-n)
+		}
+		w.write(w.newDoc(session("a", "idle")))
+		w.pass(16 * time.Second)
+		if w.items["session/a"]["facts"].(map[string]any)["state"] != "idle" {
+			t.Error("a new document is not sent")
+		}
+	})
+}
+
+// Two rejected tokens with work done in between are two renewals, no dead login.
+func TestRejectedTokensHoursApart(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.tokenLife = 100 * time.Hour
+		w.life = 30 * time.Second
+		w.login()
+		w.write(w.newDoc(session("a", "busy")))
+		w.start()
+		reject := false
+		w.with(func() {
+			w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+				if !reject || !strings.HasSuffix(r.URL.Path, "/stream") {
+					return nil
+				}
+				reject = false
+				return problem(401, "not-authenticated", nil)
+			}
+		})
+		for i := range 3 {
+			w.pass(time.Hour)
+			w.with(func() { reject = true })
+			w.pass(2 * time.Minute)
+			if b := w.boardFile(); !b.Reachable {
+				t.Fatalf("round %d: %+v", i, b.Reason)
+			}
+		}
+	})
+}
+
+// A corrected config is taken at once, whatever the trouble was.
+func TestConfigChange(t *testing.T) {
+	for _, otherAPI := range []bool{false, true} {
+		for _, name := range []string{"retried", "final"} {
+			t.Run(fmt.Sprintf("%s, another API %v", name, otherAPI), func(t *testing.T) {
+				inWorld(t, func(w *world) {
+					w.opts.ConfigFile = filepath.Join(t.TempDir(), "config.yaml")
+					w.must(os.WriteFile(w.opts.ConfigFile, []byte("a: 1"), 0o600))
+					reloads := 0
+					w.opts.Reload = func() bool {
+						w.with(func() { reloads++ })
+						return otherAPI
+					}
+					w.write(w.newDoc(session("a", "busy")))
+					w.start()
+					w.with(func() {
+						if name == "retried" {
+							w.netErr = errDial
+						} else {
+							w.intercept = func(*http.Request, map[string]any) *http.Response { return problem(403, "mfa-client-unsupported", nil) }
+						}
+					})
+					w.pass(time.Hour)
+					if w.boardFile().Reachable || reloads != 0 {
+						t.Fatalf("%d reloads", reloads)
+					}
+					w.with(func() { w.netErr, w.intercept = nil, nil })
+					w.must(os.WriteFile(w.opts.ConfigFile, []byte("a: 22"), 0o600))
+					w.pass(18 * time.Second) // a batch waits for its turn
+					if reloads != 1 || (len(w.done) == 1) != otherAPI {
+						t.Fatalf("%d reloads, ended %v", reloads, len(w.done) == 1)
+					}
+					if !otherAPI && !w.boardFile().Reachable {
+						t.Error("still waiting after the config was corrected")
+					}
+				})
+			})
+		}
+	}
 }

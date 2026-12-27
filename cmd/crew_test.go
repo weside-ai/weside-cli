@@ -2,14 +2,17 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
 
@@ -84,21 +87,124 @@ func TestCrewMove(t *testing.T) {
 	}
 }
 
+// A move that fails leaves the id's file as it was, and says when it may have
+// happened all the same.
 func TestCrewMoveKeepsTheFileUntilTheAnswer(t *testing.T) {
-	home := crewServer(t, heardBoard, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
-	path := filepath.Join(home, ".weside", "crew", "document_id")
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	refuse := func(status int) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }
+	}
+	for name, tt := range map[string]struct {
+		file   string // "" is a missing one
+		answer http.HandlerFunc
+		unsure bool
+	}{
+		"504":                     {"machine-one\n", refuse(504), true},
+		"502, damaged id":         {"no id!\n", refuse(502), true},
+		"504, no id":              {"", refuse(504), true},
+		"lost answer, damaged id": {"no id!\n", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, true},
+		"403, damaged id":         {"no id!\n", refuse(403), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex // a lost answer leaves its handler behind
+			var sent []string
+			fail := true
+			home := crewServer(t, heardBoard, func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]string
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				defer mu.Unlock()
+				sent = append(sent, body["document_id"])
+				if fail {
+					tt.answer(w, r)
+					return
+				}
+				_, _ = w.Write([]byte(`{"ended":0}`))
+			})
+			path := filepath.Join(home, ".weside", "crew", "document_id")
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if tt.file != "" {
+				if err := os.WriteFile(path, []byte(tt.file), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, _ := os.Stat(path)
+			_, err := runRootErr(t, "crew", "move", "41", "--yes")
+			if err == nil {
+				t.Fatal("a failed move reports success")
+			}
+			if got := strings.Contains(err.Error(), "may have moved") && strings.Contains(err.Error(), "again is safe"); got != tt.unsure {
+				t.Errorf("the error is %q", err)
+			}
+			after, _ := os.Stat(path)
+			if before == nil && after != nil || before != nil && !os.SameFile(before, after) {
+				t.Error("the id's file changed without a move")
+			}
+
+			mu.Lock()
+			fail = false
+			mu.Unlock()
+			runRoot(t, "crew", "move", "41", "--yes")
+			data, err := os.ReadFile(path)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil || len(sent) != 2 || sent[0] != sent[1] || strings.TrimSpace(string(data)) != sent[1] {
+				t.Errorf("the repeat sent %v, the file holds %q", sent, data)
+			}
+			if left, _ := os.ReadDir(filepath.Dir(path)); len(left) != 1 {
+				t.Errorf("%d files beside the id", len(left)-1)
+			}
+		})
+	}
+}
+
+func TestCrewServeSendsNoTokenInTheClear(t *testing.T) {
+	crewServer(t, heardBoard, func(http.ResponseWriter, *http.Request) {})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // whoever gets past the check ends at once
+	for url, refused := range map[string]bool{
+		"http://api.weside.ai": true, "HTTP://crew.test": true, "crew.test": true, "http://localhost.crew.test": true,
+		"https://crew.test": false, "http://localhost:8000": false, "http://127.0.0.1:8000": false, "http://[::1]:8000": false,
+	} {
+		viper.Set("api_url", url)
+		cmd := &cobra.Command{}
+		cmd.SetContext(ctx)
+		crewStateDir = t.TempDir()
+		err := crewServeCmd.RunE(cmd, []string{"41"})
+		crewStateDir = ""
+		if got := err != nil && strings.Contains(err.Error(), "https"); got != refused {
+			t.Errorf("crew serve against %s = %v", url, err)
+		}
+	}
+}
+
+func TestCrewServeEndsForAnotherAPI(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	write := func(text string) {
+		if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", t.TempDir())
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	write("api_url: https://one.test\n")
+	viper.SetConfigFile(file)
+	if err := viper.ReadInConfig(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte("machine-one\n"), 0o600); err != nil {
-		t.Fatal(err)
+	opts, err := crewOptions(41, nil)
+	if err != nil || opts.ConfigFile != file {
+		t.Fatalf("crewOptions() watches %q, %v", opts.ConfigFile, err)
 	}
-	before, _ := os.Stat(path)
-	if _, err := runRootErr(t, "crew", "move", "41", "--yes"); err == nil {
-		t.Fatal("a failed move reports success")
+	write("api_url: https://one.test\ndefault_companion: ada\n")
+	if opts.Reload() {
+		t.Error("another companion ends the carrier")
 	}
-	if after, err := os.Stat(path); err != nil || !os.SameFile(before, after) {
-		t.Error("the carrier was told of a move that did not happen")
+	write("api_url: https://two.test\n")
+	if !opts.Reload() {
+		t.Error("another API does not end it")
 	}
 }
 

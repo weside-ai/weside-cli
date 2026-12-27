@@ -71,17 +71,21 @@ type Options struct {
 	Connect func() (*api.Client, error)
 	// Renew replaces a token weside answered 401 for (auth.RenewToken).
 	Renew func(rejected string) error
-	// LoginFiles are the files a new login or a changed config is written to.
-	LoginFiles []string
-	// Reload reads the config again after one of them changed. May be nil.
-	Reload func()
+	// LoginFile is where a new login is written.
+	LoginFile string
+	// ConfigFile may change while the carrier runs; Reload then reads it again and
+	// reports whether it names another API, whose board is another one: the
+	// carrier ends. ConfigFile may be "".
+	ConfigFile string
+	Reload     func() (otherAPI bool)
 	// Binary is the program's own file; the carrier ends when it changed. May be "".
 	Binary string
 	Log    func(line string)
 }
 
-// Run carries until ctx ends or the installed program changes. An error it
-// cannot place ends it with that error; whoever started it starts it again.
+// Run carries until ctx ends, or the installed program or the API URL changes.
+// An error it cannot place ends it with that error; whoever started it starts it
+// again.
 func Run(ctx context.Context, opts *Options) error {
 	f := newFiles(opts.StateDir, opts.Circle)
 	release, err := f.lock()
@@ -93,7 +97,7 @@ func Run(ctx context.Context, opts *Options) error {
 		opts: opts, files: f, board: loadBoardFile(f.board()),
 		events: make(chan event, eventRoom), receipts: map[string]bool{},
 		settled: map[string]bool{}, held: map[string]bool{}, told: map[string]bool{},
-		program: markOf(opts.Binary), programNow: markOf(opts.Binary),
+		program: watch(opts.Binary), config: watch(opts.ConfigFile),
 	}
 	defer c.streams.Wait()
 	defer c.closeStream()
@@ -138,8 +142,9 @@ type carrier struct {
 	doc        *document
 	docMark    mark
 	docProblem *Reason // a version we do not know
-	program    mark
-	programNow mark
+	docGone    bool
+	program    watched
+	config     watched
 
 	// What goes out.
 	accepts    *accepts
@@ -172,7 +177,7 @@ type carrier struct {
 	in, out       backoff
 	inErr, outErr *Reason
 	final         *Reason
-	loginMarks    []mark
+	login         mark // of its file, before the last request
 	token         string
 	dirty         bool // the board file is to be written
 	saidReason    string
@@ -194,9 +199,21 @@ func (b *backoff) fail(now time.Time, atLeast time.Duration) {
 
 // step does whatever is due. It reports true when the carrier has to end.
 func (c *carrier) step(ctx context.Context) (done bool, err error) {
-	if c.programChanged() {
+	if c.program.changed() {
 		c.opts.Log("the installed CLI changed, ending")
 		return true, nil
+	}
+	if c.config.changed() {
+		if c.opts.Reload() {
+			c.opts.Log("the API URL changed, ending")
+			return true, nil
+		}
+		// Whatever failed may work with the new settings; only the board's place
+		// is not a matter of them.
+		if c.final != nil && c.final.Code != reasonOtherMachine {
+			c.final = nil
+		}
+		c.in, c.out = backoff{}, backoff{}
 	}
 	c.readDocument()
 	c.readID()
@@ -218,26 +235,41 @@ func (c *carrier) step(ctx context.Context) (done bool, err error) {
 	return false, nil
 }
 
-// programChanged waits for two equal looks, so a half-copied program is not
-// started.
-func (c *carrier) programChanged() bool {
-	if c.opts.Binary == "" {
+// watched is a file someone else replaces.
+type watched struct {
+	path     string
+	is, seen mark
+}
+
+func watch(path string) watched { return watched{path, markOf(path), markOf(path)} }
+
+// changed waits for two equal looks, and for a file that is there: an update
+// may copy slowly or remove the old one first.
+func (w *watched) changed() bool {
+	now := markOf(w.path)
+	settled := now.info != nil && now.same(w.seen)
+	w.seen = now
+	if !settled || now.same(w.is) {
 		return false
 	}
-	now := markOf(c.opts.Binary)
-	settled := now.same(c.programNow)
-	c.programNow = now
-	return settled && !now.same(c.program)
+	w.is = now
+	return true
 }
 
 func (c *carrier) readDocument() {
 	m := markOf(c.files.document())
 	if m.info == nil {
-		if c.doc == nil {
+		switch {
+		case c.doc == nil && c.docProblem == nil:
 			c.sayOnce("no document yet; waiting for the crew's collector")
+		case c.docGone: // two looks: it is replaced, not deleted, as a rule
+			c.doc, c.view, c.docProblem, c.docMark, c.dirty = nil, nil, nil, m, true
+			c.sayOnce("the document was deleted; nothing is sent")
 		}
+		c.docGone = true
 		return
 	}
+	c.docGone = false
 	if m.same(c.docMark) {
 		return
 	}
@@ -303,22 +335,21 @@ func (c *carrier) released() bool {
 	if c.final.Code == reasonOtherMachine {
 		return false
 	}
-	for i, path := range c.opts.LoginFiles {
-		if !markOf(path).same(c.loginMarks[i]) {
-			if c.opts.Reload != nil {
-				c.opts.Reload()
-			}
-			c.final = nil
-			c.restart()
-			return true
-		}
+	if markOf(c.opts.LoginFile).same(c.login) {
+		return false
 	}
-	return false
+	c.final = nil
+	c.restart()
+	return true
 }
 
 // --- in ------------------------------------------------------------------------
 
+// client returns the client of one request. The login's file is marked before
+// it is made: a login saved while the old one is being refused then counts as
+// new (released).
 func (c *carrier) client() (*api.Client, error) {
+	c.login = markOf(c.opts.LoginFile)
 	client, err := c.opts.Connect()
 	if err == nil {
 		c.token = client.Token
@@ -359,6 +390,9 @@ func (c *carrier) learn(ctx context.Context) error {
 	c.askAccepts = false
 	if c.accepts == nil || c.accepts.Version != answer.Accepts.Version {
 		c.accepts, c.view = answer.Accepts, nil
+		if c.refused != nil && c.refused.ofDocument() {
+			c.refused, c.dirty = nil, true // refused by other rules than these
+		}
 	}
 	return nil
 }
@@ -460,6 +494,7 @@ func (c *carrier) follow(ctx context.Context) (gap bool, err error) {
 	if complete && !whole {
 		state, err := c.readState(ctx)
 		if err != nil {
+			c.synced = false // the rows are taken, so they must not be read again from here
 			return false, err
 		}
 		c.board.State = state
@@ -489,11 +524,11 @@ func (c *carrier) adopt() error {
 	}
 	for _, e := range entries {
 		switch {
-		case e.DocumentID != c.id: // deleted once weside took a batch of ours
-		case !e.hasResult && !samePtr(e.MovedAt, c.movedAt):
+		case !e.hasResult && (e.DocumentID != c.id || !samePtr(e.MovedAt, c.movedAt)):
 			if err := c.stopEntry(e.id); err != nil {
 				return err
 			}
+		case e.DocumentID != c.id: // its result goes nowhere; deleted once weside took a batch of ours
 		case !c.seeded:
 			c.receipts[e.id] = true
 		}
@@ -512,6 +547,8 @@ func (c *carrier) stopEntry(id string) error {
 }
 
 type stream struct {
+	token  string
+	login  mark
 	cancel context.CancelCauseFunc
 	closed chan struct{}
 	opened time.Time
@@ -542,7 +579,7 @@ func (c *carrier) open(ctx context.Context) error {
 		return c.failed(ctx, err, &c.in, &c.inErr)
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
-	s := &stream{cancel: cancel, closed: make(chan struct{})}
+	s := &stream{cancel: cancel, closed: make(chan struct{}), token: c.token, login: c.login}
 	c.stream = s
 	path := c.path("/stream?document_id=" + url.QueryEscape(c.id))
 	dog := time.AfterFunc(silence, func() { cancel(errSilent) })
@@ -594,6 +631,7 @@ func (c *carrier) handle(ctx context.Context, ev event) error {
 	switch ev.name {
 	case evOpen:
 		c.stream.opened = now
+		c.in.renewed = false // the token is good
 		c.heard(&c.inErr)
 	case "heartbeat":
 		return c.heartbeat(ctx, ev.data, now)
@@ -607,6 +645,8 @@ func (c *carrier) handle(ctx context.Context, ev event) error {
 			c.in = backoff{}
 		}
 		if ev.name == evEnd && !errors.Is(ev.err, io.EOF) {
+			// The answer is to the login the stream was opened with.
+			c.token, c.login = ev.from.token, ev.from.login
 			return c.failed(ctx, ev.err, &c.in, &c.inErr)
 		}
 		c.in.fail(now, 0) // two that push each other out must not spin
@@ -625,6 +665,9 @@ func (c *carrier) heartbeat(ctx context.Context, data []byte, now time.Time) err
 	if hb.AcceptsVersion != "" && hb.AcceptsVersion != c.accepts.Version &&
 		(hb.AcceptsVersion != c.askedFor || now.Sub(c.askedAt) >= beat) {
 		c.askedFor, c.askAccepts = hb.AcceptsVersion, true
+	}
+	if !c.in.ready(now) {
+		return nil // weside asked for a pause, or needs one
 	}
 	if hb.Cursor != "" && hb.Cursor != c.cursor {
 		gap, err := c.follow(ctx)
@@ -738,7 +781,7 @@ func (c *carrier) compose(now time.Time) *batch {
 	// A refused answer is told with the next batch, a refused document only by
 	// those without it.
 	b.tellsRefusal = c.refused != nil && (silent || !c.refused.ofDocument())
-	due := n.changed || len(b.results) > 0 || len(b.receipt) > 0 ||
+	due := n.changed || c.outErr != nil || len(b.results) > 0 || len(b.receipt) > 0 ||
 		(b.tellsRefusal && !c.refused.told) || now.Sub(c.lastSent) >= beat
 	if !due {
 		return nil
@@ -994,10 +1037,6 @@ func (c *carrier) boardElsewhere(answer *api.Error) error {
 func (c *carrier) halt(r *Reason) error {
 	c.restart()
 	c.final, c.inErr, c.outErr = r, nil, nil
-	c.loginMarks = c.loginMarks[:0]
-	for _, path := range c.opts.LoginFiles {
-		c.loginMarks = append(c.loginMarks, markOf(path))
-	}
 	c.sayReason(r)
 	return nil
 }

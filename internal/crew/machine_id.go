@@ -44,34 +44,53 @@ func readID(path string) (string, error) {
 	return id, nil
 }
 
-// EnsureID returns the machine's id for a move to it. A missing one is made so
-// that of two makers one wins and both use its id; an unreadable one is
-// replaced.
-func EnsureID(path string) (string, error) {
+// PrepareID returns the id for a move to this machine: its own, or a new one
+// where the file is missing or holds none. The file stays as it is until
+// WriteID, after weside's yes: the carrier takes a new id up at once and would be
+// refused with it. A new id waits in a file beside it, so that a repeat after a
+// lost answer, or a second move at the same time, takes the same one.
+func PrepareID(path string) (string, error) {
 	id, err := readID(path)
 	if err == nil {
+		return id, nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, ErrNoID) {
+		return "", fmt.Errorf("reading the machine's id: %w", err)
+	}
+	next := nextID(path)
+	if id, err := readID(next); err == nil {
 		return id, nil
 	}
 	raw := make([]byte, 16)
 	_, _ = rand.Read(raw) // never fails
 	id = hex.EncodeToString(raw)
-	if !errors.Is(err, fs.ErrNotExist) {
-		return id, WriteID(path, id)
-	}
-	own := path + "." + id
-	if err := WriteID(own, id); err != nil {
+	own := next + "." + id
+	if err := writeIDFile(own, id); err != nil {
 		return "", err
 	}
 	defer func() { _ = os.Remove(own) }()
-	if err := os.Link(own, path); err != nil && !errors.Is(err, fs.ErrExist) {
-		return id, WriteID(path, id) // a file system without links
+	if err := os.Link(own, next); err == nil {
+		return id, nil
 	}
-	return readID(path)
+	if id, err := readID(next); err == nil {
+		return id, nil // another one was first
+	}
+	return id, writeIDFile(next, id) // no id in it, or a file system without links
 }
+
+func nextID(path string) string { return path + ".next" }
 
 // WriteID writes the id's file anew, also with the id it already holds: that is
 // the signal the carrier waits for after a move.
 func WriteID(path, id string) error {
+	if err := writeIDFile(path, id); err != nil {
+		return err
+	}
+	_ = os.Remove(nextID(path))
+	return nil
+}
+
+func writeIDFile(path, id string) error {
 	if err := replaceFile(path, []byte(id+"\n"), true); err != nil {
 		return fmt.Errorf("writing the machine's id: %w", err)
 	}

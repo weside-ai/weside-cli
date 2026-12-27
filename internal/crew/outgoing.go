@@ -71,7 +71,7 @@ func newView(doc *document, a *accepts, leftOut func(string)) *view {
 	readings := map[string]any{}
 	for name, source := range doc.Sources {
 		v.sources[name] = a.nested("sources", source, leftOut)
-		reading := maps.Clone(source)
+		reading := maps.Clone(v.sources[name])
 		delete(reading, "collected_at")
 		readings[name] = reading
 	}
@@ -125,6 +125,13 @@ type news struct {
 	changed bool
 }
 
+// sees reports whether an item missing in v is gone: its kind is taken and its
+// source was read.
+func (v *view) sees(kind, source string) bool {
+	_, taken := v.kinds[kind]
+	return taken && v.sources[source]["read"] == true
+}
+
 // delta compares v with base.
 func (v *view) delta(base *confirmed) news {
 	n := news{next: &confirmed{
@@ -146,7 +153,7 @@ func (v *view) delta(base *confirmed) news {
 		if _, here := v.items[key]; here || it.stays {
 			continue
 		}
-		if _, taken := v.kinds[key.kind]; !taken || v.sources[it.source]["read"] != true {
+		if !v.sees(key.kind, it.source) {
 			n.next.items[key] = it // not seen is not gone
 			continue
 		}
@@ -172,8 +179,18 @@ func (v *view) whole(state map[string]any) news {
 	open := map[string]bool{}
 	for _, it := range objects(state["items"]) {
 		facts, _ := it["facts"].(map[string]any)
-		if it["kind"] == kindQuestion && facts["state"] == "open" {
-			open[str(it["key"])] = true
+		key := itemKey{str(it["kind"]), str(it["key"])}
+		question := key.kind == kindQuestion
+		if question && facts["state"] == "open" {
+			open[key.key] = true
+		}
+		// weside keeps what a source not read lacks. The ground holds it too, so
+		// that it goes once the source is read again.
+		if _, here := v.items[key]; !here && it["origin"] == "machine" && !v.sees(key.kind, str(it["source"])) {
+			n.next.items[key] = viewItem{
+				source: str(it["source"]),
+				stays:  question && facts["state"] != "open" || key.kind == kindMember,
+			}
 		}
 	}
 	sources, _ := state["sources"].(map[string]any)

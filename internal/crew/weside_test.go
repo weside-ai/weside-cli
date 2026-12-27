@@ -56,10 +56,11 @@ type weside struct {
 	results map[string]any
 
 	batches  []sentBatch
-	requests []string // "METHOD path", in order
-	streams  int      // open now
-	mute     bool     // streams stay open without a heartbeat
-	hold     bool     // entries are not handed out
+	requests []string      // "METHOD path", in order
+	streams  int           // open now
+	mute     bool          // streams stay open without a heartbeat
+	hold     bool          // entries are not handed out
+	life     time.Duration // of a stream, 0: no end
 
 	intercept func(r *http.Request, body map[string]any) *http.Response // nil answer: go on
 	netErr    error
@@ -305,11 +306,11 @@ func (w *weside) openStream(r *http.Request) (*http.Response, error) {
 			_ = out.Close()
 		}()
 		handed := map[string]bool{}
-		beatAt := time.Now()
+		beatAt, opened := time.Now(), time.Now()
 		for {
 			w.mu.Lock()
 			frames := ""
-			if w.owner != owner {
+			if w.owner != owner || w.life > 0 && time.Since(opened) >= w.life {
 				w.mu.Unlock()
 				_, _ = io.WriteString(out, "event: reconnect\ndata: {}\n\n")
 				return
@@ -403,8 +404,8 @@ func inWorld(t *testing.T, test func(w *world)) {
 				}
 				return api.NewClient(config.APIURL()+"/api/v2", token), nil
 			},
-			Renew:      func(rejected string) error { _, err := auth.RenewToken(rejected); return err },
-			LoginFiles: []string{auth.NewStorage(config.APIURL()).FilePath()},
+			Renew:     func(rejected string) error { _, err := auth.RenewToken(rejected); return err },
+			LoginFile: auth.NewStorage(config.APIURL()).FilePath(),
 			Log: func(line string) {
 				w.with(func() { w.logged = append(w.logged, line) })
 			},

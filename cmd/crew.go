@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -46,7 +47,8 @@ var crewServeCmd = &cobra.Command{
 	Use:   "serve <circle-id>",
 	Short: "Carry the crew's local document to weside and bring the board back",
 	Long: `Carry the crew's local document to the board of a circle, and the board and its
-entries back into local files. Runs until it is stopped or the CLI is updated.
+entries back into local files. Runs until it is stopped, the CLI is updated or the
+API URL is changed.
 
 What is sent: the crew's sessions (name, role, state, what they say they do), work
 items, change requests, open ends, questions to you, the members' own state texts,
@@ -65,6 +67,9 @@ to be a document for it in the state directory (--state-dir, WE_STATE_DIR, defau
 		if err != nil {
 			return err
 		}
+		if err := requireSafeTransport(GetAPIURL()); err != nil {
+			return err
+		}
 		opts, err := crewOptions(circle, func(line string) {
 			_, _ = ui.Fprintf(cmd.ErrOrStderr(), "%s crew %d: %s\n", time.Now().UTC().Format(time.RFC3339), circle, line)
 		})
@@ -75,6 +80,16 @@ to be a document for it in the state directory (--state-dir, WE_STATE_DIR, defau
 		defer stop()
 		return crew.Run(ctx, opts)
 	},
+}
+
+// requireSafeTransport keeps an unattended process from sending the login in the
+// clear because of a typo in the address.
+func requireSafeTransport(apiURL string) error {
+	u, err := url.Parse(apiURL)
+	if err == nil && (u.Scheme == "https" || u.Scheme == "http" && auth.Environment(apiURL) == "dev") {
+		return nil
+	}
+	return errors.New("refusing to send your login in the clear: the API URL has to start with https:// (http:// only for localhost)")
 }
 
 func crewOptions(circle int, log func(string)) (*crew.Options, error) {
@@ -98,6 +113,7 @@ func crewOptions(circle int, log func(string)) (*crew.Options, error) {
 	if configFile == "" {
 		configFile = filepath.Join(configDir, "config.yaml")
 	}
+	apiURL := GetAPIURL()
 	return &crew.Options{
 		Circle:   circle,
 		StateDir: stateDir,
@@ -107,10 +123,13 @@ func crewOptions(circle int, log func(string)) (*crew.Options, error) {
 			_, err := auth.RenewToken(rejected)
 			return err
 		},
-		LoginFiles: []string{auth.NewStorage(GetAPIURL()).FilePath(), configFile},
-		Reload:     func() { _ = viper.ReadInConfig() },
-		Binary:     ownProgram(),
-		Log:        log,
+		LoginFile:  auth.NewStorage(apiURL).FilePath(),
+		ConfigFile: configFile,
+		Reload: func() bool {
+			return viper.ReadInConfig() == nil && GetAPIURL() != apiURL
+		},
+		Binary: ownProgram(),
+		Log:    log,
 	}, nil
 }
 
@@ -289,21 +308,21 @@ those it had already fetched, it stays unclear whether they took effect.
 	if err != nil {
 		return err
 	}
-	id, err := crew.EnsureID(path)
+	id, err := crew.PrepareID(path)
 	if err != nil {
 		return err
 	}
 	var result map[string]any
 	if err := client.Post(ctx, crewPath(circle, "/move"), map[string]string{"document_id": id}, &result); err != nil {
 		var answer *api.Error
-		if errors.As(err, &answer) {
+		if errors.As(err, &answer) && answer.StatusCode < http.StatusInternalServerError {
 			return crewError(err)
 		}
-		return fmt.Errorf("%w — whether the board was moved is not known; run the same command again", err)
+		return fmt.Errorf("%w — the board may have moved; running the same command again is safe", err)
 	}
 	// The carrier here waits for this file to be written anew.
 	if err := crew.WriteID(path, id); err != nil {
-		return err
+		return fmt.Errorf("the board moved, but %w — running the same command again is safe", err)
 	}
 	if IsJSON() {
 		ui.PrintJSON(result)
