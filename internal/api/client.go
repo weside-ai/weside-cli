@@ -56,6 +56,7 @@ type Error struct {
 // errorOf reads the error a response >= 400 stands for.
 func errorOf(resp *http.Response) *Error {
 	e := &Error{}
+	// Read whole, not decoded from the stream: it is parsed twice.
 	if body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20)); err == nil {
 		_ = json.Unmarshal(body, e)
 		_ = json.Unmarshal(body, &e.Extensions)

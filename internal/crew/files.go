@@ -51,6 +51,8 @@ func (f files) board() string    { return f.name(".weside.json") }
 func (f files) entries() string  { return f.name(".entries") }
 func (f files) stopped() string  { return filepath.Join(f.entries(), "stopped") }
 
+func (f files) stoppedEntry(id string) string { return filepath.Join(f.stopped(), id+".json") }
+
 func (f files) entry(id string) string  { return filepath.Join(f.entries(), id+".json") }
 func (f files) result(id string) string { return filepath.Join(f.entries(), id+".result.json") }
 
@@ -191,10 +193,10 @@ type heldEntry struct {
 	DocumentID string  `json:"document_id"`
 	MovedAt    *string `json:"moved_at"`
 	hasResult  bool
+	unread     bool // the file could not be read: whose entry it is, is not known
 }
 
-// heldEntries reads the entry files that are not stopped. One that cannot be
-// read counts as written under no id, so nobody acts on it.
+// heldEntries reads the entry files that are not stopped.
 func (f files) heldEntries() ([]heldEntry, error) {
 	listed, err := os.ReadDir(f.entries())
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -211,9 +213,11 @@ func (f files) heldEntries() ([]heldEntry, error) {
 			continue
 		}
 		e := heldEntry{id: id, hasResult: names[id+".result.json"]}
-		if data, err := os.ReadFile(f.entry(id)); err == nil {
-			_ = json.Unmarshal(data, &e)
+		data, err := os.ReadFile(f.entry(id))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // finished since the folder was listed
 		}
+		e.unread = err != nil || json.Unmarshal(data, &e) != nil || e.DocumentID == ""
 		held = append(held, e)
 	}
 	return held, nil
@@ -261,7 +265,7 @@ func (f files) stop(id string) error {
 	if err := os.MkdirAll(f.stopped(), 0o700); err != nil {
 		return err
 	}
-	err := moveDurably(f.entry(id), filepath.Join(f.stopped(), id+".json"))
+	err := moveDurably(f.entry(id), f.stoppedEntry(id))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}

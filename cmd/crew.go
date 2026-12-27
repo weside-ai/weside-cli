@@ -154,7 +154,7 @@ func parseCircleID(arg string) (int, error) {
 }
 
 func crewPath(circle int, rest string) string {
-	return "/crew/" + url.PathEscape(strconv.Itoa(circle)) + rest
+	return "/crew/" + strconv.Itoa(circle) + rest
 }
 
 // crewError puts the two refusals a person can meet in words.

@@ -17,6 +17,7 @@ const (
 	reasonOtherMachine = "other_machine"
 	reasonRefused      = "refused"
 	reasonVersion      = "version"
+	reasonNoDocument   = "no_document"
 )
 
 // Reason says why the board file is not weside's newest word. Its text is ours

@@ -712,7 +712,7 @@ func TestOldMachineAppliesNothingAfterAMove(t *testing.T) {
 		w.with(func() { w.owner, w.rev, w.movedAt = otherID, 0, "2000-01-01T00:00:20+00:00" })
 		w.pass(3 * time.Second)
 
-		if exists(w.files.entry(entryA)) || !exists(filepath.Join(w.files.stopped(), entryA+".json")) {
+		if exists(w.files.entry(entryA)) || !exists(w.files.stoppedEntry(entryA)) {
 			t.Error("an entry without a result can still be applied")
 		}
 		if w.logs("another machine since") != 1 {
@@ -754,7 +754,7 @@ func TestRefusalOfABatchStopsTheEntries(t *testing.T) {
 		})
 		w.write(w.newDoc(question("q", "withdrawn", "2000-01-01T00:00:20Z")))
 		w.pass(16 * time.Second)
-		if exists(w.files.entry(entryA)) || !exists(filepath.Join(w.files.stopped(), entryA+".json")) {
+		if exists(w.files.entry(entryA)) || !exists(w.files.stoppedEntry(entryA)) {
 			t.Error("an entry can still be applied after the refusal")
 		}
 	})
@@ -855,7 +855,7 @@ func TestEntryOfAnEarlierTimeOfTheBoardIsStopped(t *testing.T) {
 					if w.streams != 1 {
 						t.Fatalf("%d streams", w.streams)
 					}
-					if exists(filepath.Join(w.files.stopped(), entryA+".json")) != moved {
+					if exists(w.files.stoppedEntry(entryA)) != moved {
 						t.Errorf("stopped = %v, want %v", !moved, moved)
 					}
 				})
@@ -921,12 +921,8 @@ func TestEndsWhenTheProgramChanged(t *testing.T) {
 // The first batch opens the board; before it nothing is wrong.
 func TestCircleWithoutABoard(t *testing.T) {
 	inWorld(t, func(w *world) {
-		w.start()
-		w.pass(time.Minute)
-		if b := w.boardFile(); !b.Reachable || b.Reason != nil || len(w.sent()) != 0 {
-			t.Fatalf("without a document: %+v, %d batches", b, len(w.sent()))
-		}
 		w.write(w.newDoc(question("open", "open", ""), question("old", "answered", "1999-12-31T00:00:00Z")))
+		w.start()
 		w.pass(20 * time.Second)
 		w.wantKeys(w.last(), "items", "open")
 		if w.streams != 1 {
@@ -1032,7 +1028,7 @@ func TestEntryOfAnotherIDIsStoppedBeforeAnythingIsStored(t *testing.T) {
 		w.write(w.newDoc(session("a", "busy")))
 		w.start()
 		w.pass(20 * time.Second)
-		if exists(w.files.entry(entryA)) || !exists(filepath.Join(w.files.stopped(), entryA+".json")) {
+		if exists(w.files.entry(entryA)) || !exists(w.files.stoppedEntry(entryA)) {
 			t.Error("an entry of another id can still be applied")
 		}
 	})
@@ -1154,21 +1150,73 @@ func TestWaitsForTheNewProgram(t *testing.T) {
 	})
 }
 
-func TestNothingIsSentWithoutADocument(t *testing.T) {
+// Without a document this circle is no matter of the machine: nothing goes out
+// and no entry is taken.
+func TestWithoutADocument(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.start()
+		w.pass(time.Minute)
+		if w.requested() != 0 {
+			t.Errorf("%d requests before there was a document", w.requested())
+		}
+		if b := w.boardFile(); b.Reachable || b.Reason == nil || b.Reason.Code != reasonNoDocument || b.ReadAt != nil {
+			t.Errorf("before any contact: %+v", b)
+		}
+		w.write(w.newDoc(session("a", "busy")))
+		w.pass(20 * time.Second)
+		if w.streams != 1 {
+			t.Fatalf("%d streams", w.streams)
+		}
+		w.must(os.Remove(w.files.document()))
+		w.pass(3 * time.Second)
+		last := deref(w.boardFile().ReadAt)
+		n := w.requested()
+		w.with(func() { w.entries = append(w.entries, entry(entryA)) })
+		w.pass(time.Hour)
+		if got := w.requested(); got != n || w.streams != 0 {
+			t.Errorf("%d requests after the document was deleted, %d streams open", got-n, w.streams)
+		}
+		if exists(w.files.entry(entryA)) {
+			t.Error("an entry was taken")
+		}
+		if b := w.boardFile(); b.Reachable || b.Reason == nil || b.Reason.Code != reasonNoDocument || b.State == nil || last == "" || deref(b.ReadAt) != last {
+			t.Errorf("reachable %v, reason %+v", b.Reachable, b.Reason)
+		}
+		w.write(w.newDoc(session("a", "idle")))
+		w.pass(35 * time.Second)
+		if w.items["session/a"]["facts"].(map[string]any)["state"] != "idle" || len(w.entries) != 0 {
+			t.Error("a new document does not start it again")
+		}
+		if b := w.boardFile(); !b.Reachable || b.Reason != nil {
+			t.Errorf("reachable %v, reason %+v", b.Reachable, b.Reason)
+		}
+	})
+}
+
+// A file that cannot be read says nothing about whose entry it is.
+func TestUnreadableEntryStays(t *testing.T) {
 	inWorld(t, func(w *world) {
 		w.write(w.newDoc(session("a", "busy")))
 		w.start()
-		w.must(os.Remove(w.files.document()))
-		w.pass(3 * time.Second)
-		n := len(w.sent())
-		w.pass(time.Hour)
-		if got := len(w.sent()); got != n {
-			t.Errorf("%d batches after the document was deleted", got-n)
+		w.with(func() { w.entries = append(w.entries, entry(entryA)) })
+		w.pass(20 * time.Second)
+		w.stop()
+		good, err := os.ReadFile(w.files.entry(entryA))
+		w.must(err)
+		w.must(replaceFile(w.files.entry(entryA), good[:len(good)/2], false))
+		w.start()
+		w.pass(5 * time.Minute)
+		if !exists(w.files.entry(entryA)) || w.logs("ended with a move") != 0 {
+			t.Fatalf("it was stopped: %q", w.logged)
 		}
-		w.write(w.newDoc(session("a", "idle")))
-		w.pass(16 * time.Second)
-		if w.items["session/a"]["facts"].(map[string]any)["state"] != "idle" {
-			t.Error("a new document is not sent")
+		if w.logs("entry "+entryA+" cannot be read") != 1 {
+			t.Errorf("log = %q", w.logged)
+		}
+		// Readable again, and of another id: looked at again without a restart.
+		w.must(replaceFile(w.files.entry(entryA), []byte(strings.Replace(string(good), ourID, "lost-machine", 1)), false))
+		w.pass(20 * time.Second)
+		if exists(w.files.entry(entryA)) || !exists(w.files.stoppedEntry(entryA)) {
+			t.Error("it was not looked at again")
 		}
 	})
 }
@@ -1241,4 +1289,26 @@ func TestConfigChange(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The same before the board exists, when no stream says that the token is good.
+func TestRejectedTokensBeforeTheFirstBatch(t *testing.T) {
+	inWorld(t, func(w *world) {
+		reject := []string{"/crew", "/state"}
+		w.with(func() {
+			w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+				if len(reject) == 0 || !strings.HasSuffix(r.URL.Path, reject[0]) {
+					return nil
+				}
+				reject = reject[1:]
+				return problem(401, "not-authenticated", nil)
+			}
+		})
+		w.write(w.newDoc(session("a", "busy")))
+		w.start()
+		w.pass(time.Minute)
+		if b := w.boardFile(); len(reject) != 0 || len(w.items) != 1 || !b.Reachable {
+			t.Errorf("weside holds %d items, reason %+v", len(w.items), b.Reason)
+		}
+	})
 }

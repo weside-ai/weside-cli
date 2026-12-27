@@ -142,7 +142,8 @@ type carrier struct {
 	doc        *document
 	docMark    mark
 	docProblem *Reason // a version we do not know
-	docGone    bool
+	docGone    bool    // at the last look
+	noDocument bool
 	program    watched
 	config     watched
 
@@ -159,6 +160,7 @@ type carrier struct {
 	receipts   map[string]bool // written durably, not yet confirmed to weside
 	settled    map[string]bool // done; a late repeat of the stream is ignored
 	held       map[string]bool // answers weside refused, not sent again
+	unread     map[string]bool // entries whose file could not be read at the last look
 
 	// What comes in.
 	board    boardFile
@@ -220,6 +222,13 @@ func (c *carrier) step(ctx context.Context) (done bool, err error) {
 	if c.final != nil && !c.released() {
 		return false, nil
 	}
+	if c.doc == nil && c.docProblem == nil {
+		c.withoutDocument()
+		return false, nil
+	}
+	if c.noDocument {
+		c.noDocument, c.dirty = false, true
+	}
 	if c.id == "" {
 		c.sayOnce("this machine has no id yet; waiting for the crew's collector")
 		return false, nil
@@ -233,6 +242,18 @@ func (c *carrier) step(ctx context.Context) (done bool, err error) {
 		}
 	}
 	return false, nil
+}
+
+// withoutDocument: this machine has nothing to do with the circle, or no more.
+// Then nothing is sent and no entry is taken, until there is a document again.
+func (c *carrier) withoutDocument() {
+	if c.noDocument {
+		return
+	}
+	c.noDocument, c.dirty = true, true
+	c.closeStream()
+	c.synced = false
+	c.inErr, c.outErr = nil, nil
 }
 
 // watched is a file someone else replaces.
@@ -366,7 +387,11 @@ func (c *carrier) get(ctx context.Context, path string, result any) error {
 	if err != nil {
 		return err
 	}
-	return client.Get(ctx, path, result)
+	if err := client.Get(ctx, path, result); err != nil {
+		return err
+	}
+	c.in.renewed = false // the token is good
+	return nil
 }
 
 // learn asks what weside accepts: at the start, after a refusal and when a
@@ -522,17 +547,22 @@ func (c *carrier) adopt() error {
 	if err != nil {
 		return err
 	}
+	unread := map[string]bool{}
 	for _, e := range entries {
 		switch {
+		case e.unread:
+			unread[e.id] = true
+			c.sayOnce("the file of entry " + e.id + " cannot be read; it stays and is looked at again")
 		case !e.hasResult && (e.DocumentID != c.id || !samePtr(e.MovedAt, c.movedAt)):
 			if err := c.stopEntry(e.id); err != nil {
 				return err
 			}
 		case e.DocumentID != c.id: // its result goes nowhere; deleted once weside took a batch of ours
-		case !c.seeded:
+		case !c.seeded || c.unread[e.id]:
 			c.receipts[e.id] = true
 		}
 	}
+	c.unread = unread
 	c.seeded = true
 	return nil
 }
@@ -669,6 +699,7 @@ func (c *carrier) heartbeat(ctx context.Context, data []byte, now time.Time) err
 	if !c.in.ready(now) {
 		return nil // weside asked for a pause, or needs one
 	}
+	adopt := len(c.unread) > 0
 	if hb.Cursor != "" && hb.Cursor != c.cursor {
 		gap, err := c.follow(ctx)
 		if err != nil {
@@ -679,10 +710,11 @@ func (c *carrier) heartbeat(ctx context.Context, data []byte, now time.Time) err
 			return nil
 		}
 		head, _ := c.board.State["board"].(map[string]any)
-		if !samePtr(strPtr(head["moved_at"]), c.movedAt) {
-			if err := c.adopt(); err != nil {
-				return err
-			}
+		adopt = adopt || !samePtr(strPtr(head["moved_at"]), c.movedAt)
+	}
+	if adopt {
+		if err := c.adopt(); err != nil {
+			return err
 		}
 	}
 	if now.Sub(c.stream.opened) >= beat {
@@ -700,7 +732,7 @@ func (c *carrier) receive(data []byte) error {
 		c.sayOnce(err.Error() + " was ignored")
 		return nil
 	}
-	if c.settled[id] || exists(c.files.stopped()+"/"+id+".json") {
+	if c.settled[id] || exists(c.files.stoppedEntry(id)) {
 		return nil
 	}
 	if !exists(c.files.entry(id)) {
@@ -892,7 +924,7 @@ func (c *carrier) stored(b *batch) error {
 			return err
 		}
 		for _, e := range entries {
-			if e.DocumentID != "" && e.DocumentID != c.id {
+			if !e.unread && e.DocumentID != c.id {
 				if err := c.files.drop(e.id); err != nil {
 					return fmt.Errorf("deleting an entry of another id: %w", err)
 				}
@@ -1084,6 +1116,10 @@ func (c *carrier) publish() error {
 			c.board.Reachable, c.board.Reason = false, r
 			break
 		}
+	}
+	if c.noDocument && c.final == nil {
+		c.board.Reachable = false
+		c.board.Reason = &Reason{Code: reasonNoDocument, Text: "there is no crew document for this circle; nothing is sent or received"}
 	}
 	if c.board.Reachable {
 		switch {
