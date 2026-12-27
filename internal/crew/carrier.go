@@ -11,9 +11,12 @@
 //   - stored, answer lost: the next batch is built on the same ground again. weside
 //     answers a repeated one with 200 and one that no longer fits with "out of
 //     step". Nothing is logged twice.
-//   - out of step (crew-resync-required): state is read, then a full batch.
-//   - refused for its content (422): the document is not sent again until it or what
-//     weside accepts changes; meanwhile the heartbeats name place and field.
+//   - out of step (crew-resync-required): state is read, then a full batch. weside
+//     says it to a full batch too, one sent before the batch it holds; then a new
+//     one follows after a growing pause.
+//   - refused for its content (422) or its size (413): the document is not sent
+//     again until it or what weside accepts changes; meanwhile the heartbeats name
+//     place and field.
 //   - network, 429, 5xx: growing pauses up to five minutes. The next send carries the
 //     newest state, so a value overwritten meanwhile is not in weside's history.
 //   - an answer no retry repairs (login, second factor, no such circle, another
@@ -702,6 +705,10 @@ func (c *carrier) heartbeat(ctx context.Context, data []byte, now time.Time) err
 	adopt := len(c.unread) > 0
 	if hb.Cursor != "" && hb.Cursor != c.cursor {
 		gap, err := c.follow(ctx)
+		if api.HasType(err, "crew-changes-invalid") { // the cursor is of no use any more
+			c.in.fail(now, 0)
+			gap, err = true, nil
+		}
 		if err != nil {
 			return c.failed(ctx, err, &c.in, &c.inErr)
 		}
@@ -940,8 +947,12 @@ func (c *carrier) notStored(ctx context.Context, b *batch, err error, now time.T
 	switch {
 	case api.HasType(err, "crew-resync-required"):
 		c.base, c.revision, c.synced = nil, 0, false
+		if b.full { // overtaken, or this clock was set back: with a pause that grows
+			return c.failed(ctx, err, &c.out, &c.outErr)
+		}
 		return nil
-	case errors.As(err, &answer) && answer.StatusCode == http.StatusUnprocessableEntity:
+	case errors.As(err, &answer) && (answer.StatusCode == http.StatusUnprocessableEntity ||
+		answer.StatusCode == http.StatusRequestEntityTooLarge):
 		c.refuse(b, answer, now)
 		return nil
 	}

@@ -1312,3 +1312,163 @@ func TestRejectedTokensBeforeTheFirstBatch(t *testing.T) {
 		}
 	})
 }
+
+// A full batch weside has overtaken, here after the clock was set back, is built
+// anew each time and not sent in a tight loop.
+func TestOvertakenFullBatch(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.write(w.newDoc(session("a", "busy")))
+		w.with(func() { w.owner, w.rev, w.sentAt = ourID, 900, time.Now().Add(5*time.Minute) })
+		w.start()
+		w.pass(4 * time.Minute)
+		times := map[string]bool{}
+		all := w.sent()
+		for _, b := range all {
+			times[str(b.body["sent_at"])] = true
+			if !isFull(b.body) {
+				t.Error("a delta on a state weside does not have")
+			}
+		}
+		if len(all) < 2 || len(all) > 9 || len(times) != len(all) {
+			t.Errorf("%d full batches with %d times of sending in four minutes", len(all), len(times))
+		}
+		w.write(w.newDoc(session("a", "idle")))
+		w.pass(6 * time.Minute)
+		if w.items["session/a"] == nil || w.items["session/a"]["facts"].(map[string]any)["state"] != "idle" {
+			t.Errorf("weside holds %v", w.items)
+		}
+		if b := w.boardFile(); !b.Reachable || b.Reason != nil {
+			t.Errorf("reachable %v, reason %+v", b.Reachable, b.Reason)
+		}
+	})
+}
+
+// After a lost answer the retry is no repeat when a source was read meanwhile.
+func TestLostAnswerWithANewerReading(t *testing.T) {
+	for name, newer := range map[string]bool{"the same batch": false, "a newer reading": true} {
+		t.Run(name, func(t *testing.T) {
+			inWorld(t, func(w *world) {
+				w.write(w.newDoc(session("a", "busy")))
+				w.start()
+				lose := true
+				w.with(func() {
+					w.intercept = func(r *http.Request, body map[string]any) *http.Response {
+						if r.Method != http.MethodPost || !lose {
+							return nil
+						}
+						lose = false
+						_ = w.store(body)
+						return problem(502, "bad-gateway", nil)
+					}
+				})
+				w.write(w.newDoc(session("a", "idle")))
+				w.pass(16 * time.Second)
+				if newer {
+					w.write(w.newDoc(session("a", "idle")))
+				}
+				before := len(w.sent())
+				w.pass(time.Minute)
+				full := false
+				for _, b := range w.sent()[before:] {
+					full = full || isFull(b.body)
+				}
+				if lose || full != newer {
+					t.Errorf("a full state followed: %v, want %v", full, newer)
+				}
+				rows := 0
+				for _, row := range w.log {
+					if row["key"] == "a" && row["op"] == "changed" && row["after"].(map[string]any)["state"] == "idle" {
+						rows++
+					}
+				}
+				if b := w.boardFile(); !b.Reachable || w.items["session/a"]["facts"].(map[string]any)["state"] != "idle" || rows == 0 {
+					t.Errorf("weside holds %v, reason %+v", w.items, b.Reason)
+				}
+			})
+		})
+	}
+}
+
+// 413: a document larger than weside takes waits for a change like any other
+// refused content.
+func TestTooLargeADocumentIsNotSentAgain(t *testing.T) {
+	inWorld(t, func(w *world) {
+		large := 0
+		w.with(func() {
+			w.intercept = func(_ *http.Request, body map[string]any) *http.Response {
+				if len(mustJSON(body["items"])) < 5000 {
+					return nil
+				}
+				large++
+				return problem(413, "payload-too-large", nil)
+			}
+		})
+		w.write(w.newDoc(session("a", strings.Repeat("x", 5000))))
+		w.start()
+		w.pass(time.Hour)
+		if large != 1 {
+			t.Errorf("sent %d times", large)
+		}
+		if b := w.boardFile(); !b.Reachable || b.Reason == nil || b.Reason.Code != reasonRefused {
+			t.Errorf("reachable %v, reason %+v", b.Reachable, b.Reason)
+		}
+		if w.refused == nil {
+			t.Error("weside was not told")
+		}
+		w.write(w.newDoc(session("a", "idle")))
+		w.pass(31 * time.Second)
+		if w.items["session/a"] == nil || w.boardFile().Reason != nil {
+			t.Error("a smaller document is not sent")
+		}
+	})
+}
+
+// A cursor weside does not take is dropped and the board read anew.
+func TestUnusableCursor(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.write(w.newDoc(session("a", "busy")))
+		w.start()
+		w.pass(2 * time.Minute)
+		refused := 0
+		w.with(func() { // the board was made anew: its log is shorter
+			w.log = w.log[:0]
+			w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+				after := r.URL.Query().Get("after")
+				if strings.HasSuffix(r.URL.Path, "/changes") && after != "" && after != w.cursor() {
+					refused++
+				}
+				return nil
+			}
+		})
+		w.pass(5 * time.Minute)
+		if b := w.boardFile(); refused != 1 || b.cursor() != w.cursor() || !b.Reachable {
+			t.Errorf("refused %d times; cursor %s of %s, reason %+v", refused, b.cursor(), w.cursor(), b.Reason)
+		}
+	})
+}
+
+// A kind and fields of an entry that came after this CLI go into the file as
+// they are; what they mean is the applier's matter.
+func TestEntryOfAnUnknownKind(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.write(w.newDoc(session("a", "busy")))
+		w.start()
+		w.with(func() {
+			e := entry(entryA)
+			e["kind"], e["text"], e["novelty"] = "later", "words", map[string]any{"deep": []any{1.5}}
+			e["author"] = map[string]any{"role": "creator"}
+			w.entries = append(w.entries, map[string]any{"entry_id": "no id", "kind": 7}, e)
+		})
+		w.pass(20 * time.Second)
+		data, err := os.ReadFile(w.files.entry(entryA))
+		w.must(err)
+		for _, want := range []string{`"kind":"later"`, `"text":"words"`, `"novelty":{"deep":[1.5]}`, `"author":{"role":"creator"}`} {
+			if !strings.Contains(string(data), want) {
+				t.Errorf("the entry file lacks %s: %s", want, data)
+			}
+		}
+		if len(w.entries) != 1 || w.streams != 1 {
+			t.Errorf("%d entries wait, %d streams", len(w.entries), w.streams)
+		}
+	})
+}

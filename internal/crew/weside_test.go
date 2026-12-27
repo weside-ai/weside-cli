@@ -48,6 +48,8 @@ type weside struct {
 	owner   string // document_id, "" while there is no board
 	rev     int64  // 0: only a full batch fits
 	movedAt any
+	sentAt  time.Time // of the last batch stored
+	digest  string    // of the last batch stored, without its time
 	items   map[string]map[string]any
 	sources map[string]any
 	refused any
@@ -123,7 +125,7 @@ func (w *weside) RoundTrip(r *http.Request) (*http.Response, error) {
 	case "GET /41/state":
 		return reply(200, w.state()), nil
 	case "GET /41/changes":
-		return reply(200, w.changes(r.URL.Query().Get("after"))), nil
+		return w.changes(r.URL.Query().Get("after")), nil
 	case "POST /41/batches":
 		return w.store(body), nil
 	case "GET /41/stream":
@@ -184,17 +186,19 @@ func (w *weside) state() map[string]any {
 	return map[string]any{"cursor": w.cursor(), "board": w.board(), "sources": w.sources, "items": items}
 }
 
-func (w *weside) changes(after string) map[string]any {
+func (w *weside) changes(after string) *http.Response {
 	from := 0
 	if after != "" {
-		_, _ = fmt.Sscanf(after, "c%d", &from)
+		if _, err := fmt.Sscanf(after, "c%d", &from); err != nil || from > len(w.log) {
+			return problem(400, "crew-changes-invalid", map[string]any{"field": "after"})
+		}
 	}
 	const page = 3
 	to := min(from+page, len(w.log))
-	return map[string]any{
+	return reply(200, map[string]any{
 		"changes": append([]map[string]any{}, w.log[from:to]...), "cursor": fmt.Sprintf("c%d", to),
 		"complete": true, "more": to < len(w.log), "sources": w.sources, "board": w.board(),
-	}
+	})
 }
 
 func (w *weside) store(body map[string]any) *http.Response {
@@ -210,10 +214,16 @@ func (w *weside) store(body map[string]any) *http.Response {
 		return problem(409, "crew-other-machine", map[string]any{"moved_at": w.movedAt})
 	}
 	rev := int64(body["revision"].(float64))
-	if !full && (w.rev == 0 || int64(body["after_revision"].(float64)) != w.rev) {
+	sentAt, _ := time.Parse(time.RFC3339, str(body["sent_at"]))
+	digest := mustJSON([]any{body["after_revision"], body["items"], body["removed"], body["members"], body["sources"], body["settings"], body["refused"]})
+	replay := !full && w.rev != 0 && rev == w.rev && digest == w.digest
+	behind := w.sentAt.Sub(sentAt)
+	switch {
+	case !full && !replay && (w.rev == 0 || int64(body["after_revision"].(float64)) != w.rev),
+		full && w.rev != 0 && behind > 0 && behind < 10*time.Minute: // overtaken
 		return problem(409, "crew-resync-required", nil)
 	}
-	w.rev = rev
+	w.rev, w.sentAt, w.digest = rev, sentAt, digest
 	read := map[string]bool{}
 	for name, source := range body["sources"].(map[string]any) {
 		w.sources[name] = source
@@ -385,6 +395,8 @@ func inWorld(t *testing.T, test func(w *world)) {
 					"settings": []string{"work_item_url", "change_word"},
 					"results":  []string{"entry_id", "result", "at", "detail", "detail_state"},
 					"refused":  []string{"place", "field"},
+					"removed":  []string{"kind", "key"},
+					"items":    []string{"kind", "key", "source", "written_at", "facts", "text"},
 				},
 			},
 		}
