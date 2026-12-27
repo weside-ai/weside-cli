@@ -1,6 +1,6 @@
 //go:build unix
 
-package auth
+package filelock
 
 import (
 	"errors"
@@ -9,14 +9,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func tryLock(f *os.File) error {
+// TryLock locks f, or returns ErrHeld without waiting.
+func TryLock(f *os.File) error {
 	err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 	if errors.Is(err, unix.EWOULDBLOCK) {
-		return errLockHeld
+		return ErrHeld
 	}
 	return err
 }
 
-func unlock(f *os.File) error {
+// Unlock releases a lock TryLock took.
+func Unlock(f *os.File) error {
 	return unix.Flock(int(f.Fd()), unix.LOCK_UN)
 }

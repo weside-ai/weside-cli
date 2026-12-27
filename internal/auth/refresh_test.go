@@ -15,12 +15,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/spf13/viper"
 
 	"github.com/weside-ai/weside-cli/internal/auth"
 	"github.com/weside-ai/weside-cli/internal/config"
+	"github.com/weside-ai/weside-cli/internal/filelock"
 )
 
 // fakeJWT builds an unsigned JWT whose payload carries exp — enough for
@@ -237,6 +239,150 @@ func TestGetTokenRefreshFailureLeavesFileUntouched(t *testing.T) {
 	}
 	if !bytes.Equal(before, after) {
 		t.Fatalf("credentials file changed after a failed refresh")
+	}
+}
+
+// A revoked login and a dead network are two errors: a process that runs for
+// weeks gives up on the first and retries the second.
+func TestRefreshFailuresAreToldApart(t *testing.T) {
+	respond := func(status int, body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		}
+	}
+	tests := []struct {
+		name    string
+		handler http.HandlerFunc // nil: nothing listens
+		want    error            // nil: neither class
+	}{
+		{"invalid_grant", respond(400, `{"error":"invalid_grant"}`), auth.ErrLoginRequired},
+		{"an ended session by its Supabase code", respond(400, `{"error_code":"refresh_token_not_found"}`), auth.ErrLoginRequired},
+		{"another refusal", respond(400, `{"error":"invalid_client"}`), nil},
+		{"429", respond(429, `{}`), auth.ErrRenewalFailed},
+		{"503", respond(503, `down`), auth.ErrRenewalFailed},
+		{"no network", nil, auth.ErrRenewalFailed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(tt.handler)
+			if tt.handler == nil {
+				srv.Close()
+			} else {
+				t.Cleanup(srv.Close)
+			}
+			setupHome(t, srv.URL, auth.Tokens{AccessToken: fakeJWT(t, time.Now().Add(-time.Minute), "old"), RefreshToken: "refresh-0"})
+			_, err := auth.GetToken()
+			if err == nil {
+				t.Fatal("want an error")
+			}
+			for _, class := range []error{auth.ErrLoginRequired, auth.ErrRenewalFailed} {
+				if got := errors.Is(err, class); got != errors.Is(tt.want, class) {
+					t.Errorf("errors.Is(%v, %v) = %v", err, class, got)
+				}
+			}
+			if advised := strings.Contains(err.Error(), "weside auth login"); advised == errors.Is(tt.want, auth.ErrRenewalFailed) {
+				t.Errorf("the advice to log in again is wrong in %q", err)
+			}
+		})
+	}
+	t.Run("no login at all", func(t *testing.T) {
+		path := setupHome(t, "http://unused.test", auth.Tokens{AccessToken: "x"})
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := auth.GetToken(); !errors.Is(err, auth.ErrLoginRequired) {
+			t.Errorf("GetToken() = %v, want ErrLoginRequired", err)
+		}
+	})
+}
+
+// A login or logout waits for a renewal that is under way.
+func TestLoginAndLogoutWaitForTheRenewal(t *testing.T) {
+	old, fresh := auth.Tokens{AccessToken: "old"}, auth.Tokens{AccessToken: "new"}
+	for name, change := range map[string]func(*auth.Storage) error{
+		"login":  func(s *auth.Storage) error { return s.Save(&fresh) },
+		"logout": func(s *auth.Storage) error { return s.Delete() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				path := setupHome(t, "http://unused.test", old)
+				before, _ := os.ReadFile(path)
+				renewal, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = renewal.Close() }()
+				if err := filelock.TryLock(renewal); err != nil {
+					t.Fatal(err)
+				}
+				storage := auth.NewStorage("https://api.weside.ai")
+				storage.SetFilePath(path)
+				done := make(chan error, 1)
+				go func() { done <- change(storage) }()
+				time.Sleep(time.Second)
+				if after, _ := os.ReadFile(path); !bytes.Equal(before, after) {
+					t.Error("the file was changed during a renewal")
+				}
+				_ = filelock.Unlock(renewal)
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				if after, _ := os.ReadFile(path); bytes.Equal(before, after) {
+					t.Error("nothing was changed after the renewal")
+				}
+			})
+		})
+	}
+}
+
+// A CLI from before that lock can still change the file during a renewal: the
+// renewal then drops its own result, a refusal too.
+func TestRenewalGivesWayToALoginOrLogout(t *testing.T) {
+	newLogin := fakeJWT(t, time.Now().Add(time.Hour), "new login")
+	for _, status := range []int{200, 400} {
+		for _, loggedOut := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%d, logged out %v", status, loggedOut), func(t *testing.T) {
+				var path string
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if loggedOut {
+						_ = os.Remove(path)
+					} else {
+						_ = os.WriteFile(path, []byte(`{"access_token":"`+newLogin+`","refresh_token":"other"}`), 0o600)
+					}
+					w.WriteHeader(status)
+					_, _ = w.Write([]byte(`{"error":"invalid_grant","access_token":"renewed","refresh_token":"r"}`))
+				}))
+				defer srv.Close()
+				path = setupHome(t, srv.URL, auth.Tokens{AccessToken: fakeJWT(t, time.Now().Add(-time.Minute), "old"), RefreshToken: "refresh-0"})
+				got, err := auth.GetToken()
+				if loggedOut {
+					if _, statErr := os.Stat(path); statErr == nil || !errors.Is(err, auth.ErrLoginRequired) {
+						t.Errorf("the login came back (%v), GetToken: %v", statErr == nil, err)
+					}
+					return
+				}
+				if err != nil || got != newLogin || readTokens(t, path).AccessToken != newLogin {
+					t.Errorf("the new login was not kept or not used: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// RenewToken replaces a token the backend rejected before its exp, and spends
+// no refresh token when another process has already renewed the session.
+func TestRenewToken(t *testing.T) {
+	fake := newFakeTokenServer(t, "refresh-0")
+	fake.delay = 0
+	fresh := fakeJWT(t, time.Now().Add(time.Hour), "fresh")
+	setupHome(t, fake.srv.URL, auth.Tokens{AccessToken: fresh, RefreshToken: "refresh-0"})
+
+	if got, err := auth.RenewToken("an older one"); err != nil || got != fresh || fake.requests.Load() != 0 {
+		t.Fatalf("a renewed session was renewed again (%d requests, %v)", fake.requests.Load(), err)
+	}
+	if got, err := auth.RenewToken(fresh); err != nil || got == fresh || fake.requests.Load() != 1 {
+		t.Fatalf("the rejected token was not replaced (%d requests, %v)", fake.requests.Load(), err)
 	}
 }
 
@@ -463,6 +609,9 @@ func TestGetTokenRefreshWritesOnlyItsEnvironment(t *testing.T) {
 	prodPath := setupHome(t, fake.srv.URL, auth.Tokens{AccessToken: prodTok, RefreshToken: "prod-refresh"})
 	prodBefore, err := os.ReadFile(prodPath)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(prodPath + ".lock"); err != nil { // of the login above
 		t.Fatal(err)
 	}
 

@@ -1,0 +1,146 @@
+package crew
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+)
+
+// What weside answers on /api/v2/crew.
+
+// accepts is what weside takes today: names, never values. A newer machine sends
+// no more than this, since an unknown field refuses the whole batch.
+type accepts struct {
+	Version string                `json:"accepts_version"`
+	Kinds   map[string]kindFields `json:"kinds"`
+	Batch   []string              `json:"batch"`
+	// Nested are the fields inside a batch's fields: settings, members, sources,
+	// results, refused.
+	Nested map[string][]string `json:"nested"`
+}
+
+type kindFields struct {
+	Facts []string `json:"facts"`
+	Text  []string `json:"text"`
+}
+
+// keep returns the fields of m that names holds; what falls away is told.
+func keep(m map[string]any, names []string, where string, leftOut func(string)) map[string]any {
+	out := make(map[string]any, len(m))
+	for name, value := range m {
+		if slices.Contains(names, name) {
+			out[name] = value
+		} else {
+			leftOut(where + "." + name)
+		}
+	}
+	return out
+}
+
+// nested filters one object inside the batch field of that name.
+func (a *accepts) nested(field string, m map[string]any, leftOut func(string)) map[string]any {
+	names, ok := a.Nested[field]
+	if !ok {
+		return m
+	}
+	return keep(m, names, field, leftOut)
+}
+
+// stored is the answer to a batch.
+type stored struct {
+	Revision int64 `json:"revision"`
+}
+
+// changesPage is one page of the log. Cursor is its end; More says to read on.
+type changesPage struct {
+	Changes  []map[string]any `json:"changes"`
+	Cursor   string           `json:"cursor"`
+	Complete bool             `json:"complete"`
+	More     bool             `json:"more"`
+	Sources  map[string]any   `json:"sources"`
+	Board    map[string]any   `json:"board"`
+}
+
+type heartbeat struct {
+	Cursor         string `json:"cursor"`
+	AcceptsVersion string `json:"accepts_version"`
+}
+
+// maxFrame bounds one line of the stream; an entry's text has 8,000 characters.
+const maxFrame = 1 << 20
+
+// readFrames calls handle for every event of an SSE stream until it ends.
+func readFrames(r io.Reader, handle func(event string, data []byte) error) error {
+	lines := bufio.NewScanner(r)
+	lines.Buffer(make([]byte, 0, 64<<10), maxFrame)
+	var event string
+	var data []string
+	for lines.Scan() {
+		line := lines.Text()
+		field, value, _ := strings.Cut(line, ":")
+		value = strings.TrimPrefix(value, " ")
+		switch {
+		case line == "":
+			if event != "" {
+				if err := handle(event, []byte(strings.Join(data, "\n"))); err != nil {
+					return err
+				}
+			}
+			event, data = "", nil
+		case field == "event":
+			event = value
+		case field == "data":
+			data = append(data, value)
+		}
+	}
+	if err := lines.Err(); err != nil {
+		return err
+	}
+	return io.EOF
+}
+
+// parseEntry reads an entry as it came. target and text are there also when
+// they are null, whatever weside left out.
+func parseEntry(data []byte) (id string, entry map[string]any, err error) {
+	if err := json.Unmarshal(data, &entry); err != nil {
+		return "", nil, errors.New("an entry that is no JSON object")
+	}
+	id, _ = entry["entry_id"].(string)
+	if !entryID.MatchString(id) {
+		return "", nil, errors.New("an entry without a usable id")
+	}
+	for _, name := range []string{"target", "text"} {
+		if _, ok := entry[name]; !ok {
+			entry[name] = nil
+		}
+	}
+	return id, entry, nil
+}
+
+func str(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func strPtr(v any) *string {
+	if s, ok := v.(string); ok {
+		return &s
+	}
+	return nil
+}
+
+func samePtr(a, b *string) bool {
+	return (a == nil) == (b == nil) && (a == nil || *a == *b)
+}
+
+func mustJSON(v any) string {
+	data, err := json.Marshal(v)
+	if err != nil { // a value that came out of a JSON file
+		panic(fmt.Sprintf("crew: marshaling: %v", err))
+	}
+	return string(data)
+}

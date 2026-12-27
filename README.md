@@ -152,6 +152,21 @@ weside chat --stream -m "Tell me a story"
 > account linked to the weside bot — Telegram makes that account the owner of
 > the set (`409 telegram-bot-required` otherwise).
 
+### Crew Board
+
+For the crew of coding agents the [we Plugin](https://github.com/weside-ai/claude-code-plugin) runs on your machine. The plugin writes one local document per circle; these commands carry it to the board of a circle you created.
+
+| Command | Description |
+|---------|-------------|
+| `weside crew serve <circle-id>` | Carry the crew's local document to weside and bring the board and its entries back; runs until it is stopped, the CLI is updated or the API URL changes (`--state-dir <dir>`) |
+| `weside crew state <circle-id>` | Show the board as weside has it |
+| `weside crew move <circle-id>` | Give the board to this machine; asks first (`--yes` skips the question) |
+
+> **What is sent:** the crew's sessions (name, role, state, what they say they do),
+> work items, change requests, open ends, questions to you, the members' own state
+> texts, and when each was last read. Not sent: transcripts, paths, host names, logs,
+> tokens. Without a circle nothing is sent at all.
+
 ### Configuration
 
 | Command | Description |
