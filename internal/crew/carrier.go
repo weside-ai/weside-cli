@@ -21,6 +21,8 @@
 //     "not read" goes in its place. After a pause the real one is tried again. If
 //     weside refuses the other one too, batches go without a load until weside, asked
 //     again, still names it as accepted.
+//   - refused for commands or command_reach: that field alone is left out, and
+//     tried again after the same pause.
 //   - network, 429, 5xx: growing pauses up to five minutes. The next send carries the
 //     newest state, so a value overwritten meanwhile is not in weside's history.
 //   - an answer no retry repairs (login, second factor, no such circle, another
@@ -105,7 +107,8 @@ func Run(ctx context.Context, opts *Options) error {
 		opts: opts, files: f, board: loadBoardFile(f.board()),
 		events: make(chan event, eventRoom), receipts: map[string]bool{},
 		settled: map[string]bool{}, held: map[string]bool{}, told: map[string]bool{},
-		program: watch(opts.Binary), config: watch(opts.ConfigFile),
+		heldUntil: map[string]time.Time{},
+		program:   watch(opts.Binary), config: watch(opts.ConfigFile),
 	}
 	defer c.streams.Wait()
 	defer c.closeStream()
@@ -166,10 +169,11 @@ type carrier struct {
 	lastSent   time.Time
 	refused    *refusal
 	load       loadHold
-	receipts   map[string]bool // written durably, not yet confirmed to weside
-	settled    map[string]bool // done; a late repeat of the stream is ignored
-	held       map[string]bool // answers weside refused, not sent again
-	unread     map[string]bool // entries whose file could not be read at the last look
+	heldUntil  map[string]time.Time // command fields weside refused
+	receipts   map[string]bool      // written durably, not yet confirmed to weside
+	settled    map[string]bool      // done; a late repeat of the stream is ignored
+	held       map[string]bool      // answers weside refused, not sent again
+	unread     map[string]bool      // entries whose file could not be read at the last look
 
 	// What comes in.
 	board    boardFile
@@ -433,6 +437,7 @@ func (c *carrier) learn(ctx context.Context) error {
 	}
 	if c.accepts == nil || c.accepts.Version != answer.Accepts.Version {
 		c.accepts, c.view, c.load = answer.Accepts, nil, loadHold{}
+		clear(c.heldUntil)
 		if c.refused != nil && c.refused.ofDocument() {
 			c.refused, c.dirty = nil, true // refused by other rules than these
 		}
@@ -870,6 +875,11 @@ func (c *carrier) body(b *batch, n *news, answers map[string]answer, now time.Ti
 			body["load"] = b.load.value
 			maps.Copy(sources, b.load.sources)
 		}
+		for field, value := range map[string]json.RawMessage{fieldCommands: c.view.commands, fieldReach: c.view.reach} {
+			if value != nil && !now.Before(c.heldUntil[field]) {
+				body[field] = value
+			}
+		}
 		body["sources"] = sources
 		if len(n.items) > 0 {
 			body["items"] = n.items
@@ -996,19 +1006,26 @@ func (c *carrier) refuse(b *batch, answer *api.Error, now time.Time) {
 			}
 		}
 	}
-	r.ofLoad = r.namesLoad()
+	ofLoad, field := r.namesLoad(), r.namesCommandField()
+	r.alone = ofLoad || field != ""
+	carried := b.load != nil // the field held back alone went with this batch
+	if field != "" {
+		_, carried = b.body[field]
+	}
 	switch {
-	case r.ofLoad && b.load != nil:
+	case ofLoad && carried:
 		c.load.refused(b.load, c.view, now)
-	case !held && !r.ofLoad:
+	case field != "" && carried:
+		c.heldUntil[field] = now.Add(loadPause)
+	case !held && !r.alone:
 		r.digest = c.view.digest
 	}
-	if b.content == nil || r.ofLoad && b.load == nil { // even the bare one: do not insist
+	if b.content == nil || r.alone && !carried { // even the bare one: do not insist
 		c.out.fail(now, 0)
 	}
 	c.refused, c.dirty = r, true
-	// The answer to this question holds the sending up, so not for a load alone.
-	c.askAccepts = c.askAccepts || !r.ofLoad
+	// The answer to this question holds the sending up, so not for a field held back alone.
+	c.askAccepts = c.askAccepts || !r.alone
 	c.sayOnce(fmt.Sprintf("weside refused a batch for its content: place %s, field %s", mustJSON(r.place), mustJSON(r.field)))
 }
 
@@ -1165,7 +1182,7 @@ func (c *carrier) publish() error {
 		switch {
 		case c.docProblem != nil:
 			c.board.Reason = c.docProblem
-		case c.refused != nil && !c.refused.ofLoad:
+		case c.refused != nil && !c.refused.alone:
 			c.board.Reason = &Reason{Code: reasonRefused, Text: "weside refused the document for its content"}
 		}
 	}
