@@ -945,14 +945,18 @@ func TestBoardFileFollowsWeside(t *testing.T) {
 					"after": map[string]any{"red": i == 4}, "text": nil,
 				})
 			}
-			w.log = append(w.log, map[string]any{"kind": "entry", "key": entryA, "op": "added", "logged_at": stamp(time.Now())})
+			w.log = append(w.log, map[string]any{"kind": "entry", "key": entryA, "op": "added", "logged_at": stamp(time.Now())},
+				map[string]any{
+					"kind": "source", "key": "sessions", "op": "changed", "origin": "weside", "logged_at": stamp(time.Now()),
+					"after": map[string]any{"silent_from": stamp(time.Now().Add(-time.Hour)), "silent_until": stamp(time.Now())},
+				})
 		})
 		w.pass(16 * time.Second)
 		b := w.boardFile()
 		found := false
 		for _, it := range objects(b.State["items"]) {
-			if it["kind"] == "entry" {
-				t.Error("an entry stands among the board's items")
+			if it["kind"] == "entry" || it["kind"] == "source" {
+				t.Errorf("a row of kind %v stands among the board's items", it["kind"])
 			}
 			if it["kind"] == "marker" {
 				found = it["facts"].(map[string]any)["red"] == true && it["origin"] == "weside"

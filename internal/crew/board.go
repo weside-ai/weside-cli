@@ -74,6 +74,8 @@ func (b *boardFile) apply(rows []map[string]any) bool {
 		switch key.kind {
 		case "entry": // an entry reaches the machine by the stream alone
 			continue
+		case "source": // says that a source was silent; no item of the board
+			continue
 		case "carrier":
 			b.Changes = append(b.Changes, row)
 			continue
