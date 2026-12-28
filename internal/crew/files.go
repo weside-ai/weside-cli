@@ -140,6 +140,7 @@ type document struct {
 	Items      []item                    `json:"items"`
 	Members    []map[string]any          `json:"members"` // nil: not read, not the same as none
 	Settings   map[string]any            `json:"settings"`
+	Load       json.RawMessage           `json:"load"` // nil: not there; null: the crew measures none
 }
 
 type item struct {

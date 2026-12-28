@@ -26,6 +26,7 @@ type view struct {
 	settings string
 	sources  map[string]map[string]any
 	readings string // the sources without their times: what counts as a change of them
+	load     *load  // nil: the document has none, or weside takes none
 	digest   [sha256.Size]byte
 	kinds    map[string]kindFields // what weside takes
 }
@@ -69,7 +70,11 @@ func newView(doc *document, a *accepts, leftOut func(string)) *view {
 		}
 	}
 	readings := map[string]any{}
+	v.load = newLoad(doc, a, leftOut)
 	for name, source := range doc.Sources {
+		if _, ok := loadSources[name]; ok {
+			continue // goes with the load, and is no news either
+		}
 		v.sources[name] = a.nested("sources", source, leftOut)
 		reading := maps.Clone(v.sources[name])
 		delete(reading, "collected_at")
@@ -95,6 +100,82 @@ func newView(doc *document, a *accepts, leftOut func(string)) *view {
 	return v
 }
 
+// loadSources are the two sources that tell the load's age, with the seconds
+// between their readings.
+var loadSources = map[string]int{"load_machine": 120, "load_accounts": 600}
+
+// loadPause is how long a refused load is held back before it is tried again.
+const loadPause = 10 * time.Minute
+
+// load is the machine's load with its two sources. It is in no digest and no
+// comparison, so it never makes a batch due: it rides on those that go anyway.
+type load struct {
+	value   any // nil: the crew measures none
+	sources map[string]map[string]any
+}
+
+func newLoad(doc *document, a *accepts, leftOut func(string)) *load {
+	if doc.Load == nil {
+		return nil
+	}
+	if !slices.Contains(a.Batch, "load") {
+		leftOut("batch.load")
+		return nil
+	}
+	l := &load{sources: map[string]map[string]any{}}
+	_ = json.Unmarshal(doc.Load, &l.value) // it was read as JSON with the document
+	l.value = a.within("load", l.value, leftOut)
+	for name := range loadSources {
+		if source, ok := doc.Sources[name]; ok {
+			l.sources[name] = a.nested("sources", source, leftOut)
+		}
+	}
+	return l
+}
+
+// unread stands in for a load weside refused. Null would say that the crew
+// measures none. Nothing of the refused one is in it; without a time weside
+// keeps that of its last reading.
+func (a *accepts) unread() *load {
+	quiet := func(string) {}
+	l := &load{
+		value:   a.within("load", map[string]any{"value": nil, "bound_by": nil, "machine": nil, "accounts": nil}, quiet),
+		sources: map[string]map[string]any{},
+	}
+	for name, every := range loadSources {
+		l.sources[name] = a.nested("sources", map[string]any{
+			"collected_at": nil, "every_s": every, "read": false, "gap": "failed",
+		}, quiet)
+	}
+	return l
+}
+
+// loadHold is what became of a refused load. The zero value sends the real one.
+type loadHold struct {
+	until time.Time // before it the unread one goes in its place
+	out   bool      // that one was refused too: neither goes, until weside is asked again
+}
+
+// next is the load of a batch sent now, nil for none.
+func (h loadHold) next(v *view, a *accepts, now time.Time) *load {
+	switch {
+	case v.load == nil || h.out:
+		return nil
+	case v.load.value != nil && now.Before(h.until):
+		return a.unread()
+	}
+	return v.load
+}
+
+// refused notes that weside did not take sent, a load of v or the unread one.
+func (h *loadHold) refused(sent *load, v *view, now time.Time) {
+	h.out = sent != v.load || sent.value == nil
+	h.until = now.Add(loadPause)
+}
+
+// asks reports whether weside is to be asked whether it takes a load now.
+func (h loadHold) asks(now time.Time) bool { return h.out && !now.Before(h.until) }
+
 // confirmed is what weside has said yes to: the ground of the next delta. Its
 // view is replaced by each batch with content.
 type confirmed struct {
@@ -113,6 +194,7 @@ type batch struct {
 	full    bool
 	results []string
 	receipt []string
+	load    *load // nil: it says nothing of the load
 	// tellsRefusal: it carries what weside refused.
 	tellsRefusal bool
 }
@@ -223,9 +305,26 @@ type refusal struct {
 	place, field any
 	digest       [sha256.Size]byte // of the document that is not sent again
 	told         bool
+	ofLoad       bool
 }
 
-// ofDocument is false for a refused answer, which is held back alone.
+// namesLoad reports whether the refusal is about the load or one of its two
+// sources. Both are fields of the batch itself, so there is no place.
+func (r *refusal) namesLoad() bool {
+	if r.place != nil {
+		return false
+	}
+	field := str(r.field)
+	if strings.HasPrefix(field, "load") {
+		return true
+	}
+	rest, ok := strings.CutPrefix(field, "sources.")
+	name, _, _ := strings.Cut(rest, ".")
+	return ok && loadSources[name] != 0
+}
+
+// ofDocument is false for a refused answer and a refused load, which are held
+// back alone.
 func (r *refusal) ofDocument() bool { return r.digest != [sha256.Size]byte{} }
 
 // answer is an entry's result as the applier laid it down.

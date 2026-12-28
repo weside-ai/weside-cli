@@ -50,6 +50,26 @@ func (a *accepts) nested(field string, m map[string]any, leftOut func(string)) m
 	return keep(m, names, field, leftOut)
 }
 
+// within filters v like nested and what lies in it by its path, joined with
+// dots; a list adds nothing to the path.
+func (a *accepts) within(path string, v any, leftOut func(string)) any {
+	switch v := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for name, value := range a.nested(path, v, leftOut) {
+			out[name] = a.within(path+"."+name, value, leftOut)
+		}
+		return out
+	case []any:
+		out := make([]any, 0, len(v))
+		for _, value := range v {
+			out = append(out, a.within(path, value, leftOut))
+		}
+		return out
+	}
+	return v
+}
+
 // stored is the answer to a batch.
 type stored struct {
 	Revision int64 `json:"revision"`

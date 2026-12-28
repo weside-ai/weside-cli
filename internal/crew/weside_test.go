@@ -53,6 +53,7 @@ type weside struct {
 	items   map[string]map[string]any
 	sources map[string]any
 	refused any
+	load    any
 	log     []map[string]any
 	entries []map[string]any // waiting for a receipt
 	results map[string]any
@@ -215,7 +216,7 @@ func (w *weside) store(body map[string]any) *http.Response {
 	}
 	rev := int64(body["revision"].(float64))
 	sentAt, _ := time.Parse(time.RFC3339, str(body["sent_at"]))
-	digest := mustJSON([]any{body["after_revision"], body["items"], body["removed"], body["members"], body["sources"], body["settings"], body["refused"]})
+	digest := mustJSON([]any{body["after_revision"], body["items"], body["removed"], body["members"], body["sources"], body["settings"], body["refused"], body["load"]})
 	replay := !full && w.rev != 0 && rev == w.rev && digest == w.digest
 	behind := w.sentAt.Sub(sentAt)
 	switch {
@@ -261,6 +262,9 @@ func (w *weside) store(body map[string]any) *http.Response {
 		w.log = append(w.log, map[string]any{"kind": kind, "key": id, "op": "removed", "logged_at": stamp(time.Now())})
 	}
 	w.refused = body["refused"]
+	if load, named := body["load"]; named || full {
+		w.load = load
+	}
 	receipts, _ := body["receipts"].([]any)
 	w.entries = slices.DeleteFunc(w.entries, func(e map[string]any) bool { return slices.Contains(receipts, e["entry_id"]) })
 	for _, r := range objects(body["results"]) {

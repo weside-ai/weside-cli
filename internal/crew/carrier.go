@@ -17,6 +17,10 @@
 //   - refused for its content (422) or its size (413): the document is not sent
 //     again until it or what weside accepts changes; meanwhile the heartbeats name
 //     place and field.
+//   - refused for the load in it: the load alone is held back, and one that says
+//     "not read" goes in its place. After a pause the real one is tried again. If
+//     weside refuses the other one too, batches go without a load until weside, asked
+//     again, still names it as accepted.
 //   - network, 429, 5xx: growing pauses up to five minutes. The next send carries the
 //     newest state, so a value overwritten meanwhile is not in weside's history.
 //   - an answer no retry repairs (login, second factor, no such circle, another
@@ -42,6 +46,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -160,6 +165,7 @@ type carrier struct {
 	revision   int64      // of the last stored batch; 0: only a full one fits
 	lastSent   time.Time
 	refused    *refusal
+	load       loadHold
 	receipts   map[string]bool // written durably, not yet confirmed to weside
 	settled    map[string]bool // done; a late repeat of the stream is ignored
 	held       map[string]bool // answers weside refused, not sent again
@@ -398,10 +404,12 @@ func (c *carrier) get(ctx context.Context, path string, result any) error {
 }
 
 // learn asks what weside accepts: at the start, after a refusal and when a
-// heartbeat names another version.
+// heartbeat names another version. For a load that is held out it asks again too,
+// but a failure of that question alone disturbs nothing.
 func (c *carrier) learn(ctx context.Context) error {
 	now := time.Now()
-	if (c.accepts != nil && !c.askAccepts) || !c.in.ready(now) {
+	needed := c.accepts == nil || c.askAccepts
+	if !needed && !c.load.asks(now) || !c.in.ready(now) {
 		return nil
 	}
 	var answer struct {
@@ -412,12 +420,19 @@ func (c *carrier) learn(ctx context.Context) error {
 	if err == nil && (answer.Accepts == nil || len(answer.Accepts.Kinds) == 0) {
 		err = errors.New("weside does not say what it accepts")
 	}
+	if err != nil && !needed {
+		c.load.until = now.Add(loadPause)
+		return nil
+	}
 	if err != nil {
 		return c.failed(ctx, err, &c.in, &c.inErr)
 	}
 	c.askAccepts = false
+	if c.load.asks(now) {
+		c.load = loadHold{}
+	}
 	if c.accepts == nil || c.accepts.Version != answer.Accepts.Version {
-		c.accepts, c.view = answer.Accepts, nil
+		c.accepts, c.view, c.load = answer.Accepts, nil, loadHold{}
 		if c.refused != nil && c.refused.ofDocument() {
 			c.refused, c.dirty = nil, true // refused by other rules than these
 		}
@@ -805,6 +820,9 @@ func (c *carrier) compose(now time.Time) *batch {
 		n, b.full = c.view.whole(c.board.State), true
 	}
 	b.content = n.next
+	if b.content != nil {
+		b.load = c.load.next(c.view, c.accepts, now)
+	}
 
 	answers := c.answers()
 	for id := range answers {
@@ -847,7 +865,12 @@ func (c *carrier) body(b *batch, n *news, answers map[string]answer, now time.Ti
 		body["after_revision"] = c.revision
 	}
 	if b.content != nil {
-		body["sources"] = c.view.sources
+		sources := maps.Clone(c.view.sources)
+		if b.load != nil {
+			body["load"] = b.load.value
+			maps.Copy(sources, b.load.sources)
+		}
+		body["sources"] = sources
 		if len(n.items) > 0 {
 			body["items"] = n.items
 		}
@@ -959,8 +982,8 @@ func (c *carrier) notStored(ctx context.Context, b *batch, err error, now time.T
 	return c.failed(ctx, err, &c.out, &c.outErr)
 }
 
-// refuse notes what weside named of a batch. An answer it does not take is held
-// back alone; else the document waits for a change.
+// refuse notes what weside named of a batch. An answer or a load it does not take
+// is held back alone; else the document waits for a change.
 func (c *carrier) refuse(b *batch, answer *api.Error, now time.Time) {
 	r := &refusal{}
 	_ = json.Unmarshal(answer.Extensions["place"], &r.place)
@@ -973,13 +996,19 @@ func (c *carrier) refuse(b *batch, answer *api.Error, now time.Time) {
 			}
 		}
 	}
-	if !held {
+	r.ofLoad = r.namesLoad()
+	switch {
+	case r.ofLoad && b.load != nil:
+		c.load.refused(b.load, c.view, now)
+	case !held && !r.ofLoad:
 		r.digest = c.view.digest
 	}
-	if b.content == nil { // even the bare one: do not insist
+	if b.content == nil || r.ofLoad && b.load == nil { // even the bare one: do not insist
 		c.out.fail(now, 0)
 	}
-	c.refused, c.askAccepts, c.dirty = r, true, true
+	c.refused, c.dirty = r, true
+	// The answer to this question holds the sending up, so not for a load alone.
+	c.askAccepts = c.askAccepts || !r.ofLoad
 	c.sayOnce(fmt.Sprintf("weside refused a batch for its content: place %s, field %s", mustJSON(r.place), mustJSON(r.field)))
 }
 
@@ -1136,7 +1165,7 @@ func (c *carrier) publish() error {
 		switch {
 		case c.docProblem != nil:
 			c.board.Reason = c.docProblem
-		case c.refused != nil:
+		case c.refused != nil && !c.refused.ofLoad:
 			c.board.Reason = &Reason{Code: reasonRefused, Text: "weside refused the document for its content"}
 		}
 	}
