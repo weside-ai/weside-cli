@@ -828,7 +828,8 @@ func TestLoadRefusedInEveryForm(t *testing.T) {
 		w.with(func() {
 			w.intercept = func(r *http.Request, body map[string]any) *http.Response {
 				if r.URL.Path == "/api/v2/crew" {
-					if asked++; asked == 2 { // a failure of this question disturbs nothing
+					asked++
+					if asked == 2 { // a failure of this question disturbs nothing
 						return problem(502, "bad-gateway", nil)
 					}
 				}
