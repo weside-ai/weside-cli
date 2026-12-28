@@ -1218,7 +1218,7 @@ func TestBoardFileFollowsWeside(t *testing.T) {
 		if !found || b.cursor() != w.cursor() {
 			t.Errorf("the marker is there: %v; cursor %s of %s", found, b.cursor(), w.cursor())
 		}
-		if len(b.Changes) != 1 || b.Changes[0]["kind"] != "session" {
+		if len(b.Changes) != 2 || b.Changes[0]["kind"] != "session" || b.Changes[1]["kind"] != "source" {
 			t.Errorf("lanes = %v", b.Changes)
 		}
 		if at, _ := time.Parse(time.RFC3339, deref(b.ReadAt)); time.Since(at) > 15*time.Second {
@@ -1335,7 +1335,8 @@ func TestLanesHoldEachRowOnce(t *testing.T) {
 		w.with(func() {
 			w.log = append(w.log,
 				map[string]any{"kind": "session", "key": "x", "op": "added", "after": map[string]any{}, "logged_at": stamp(time.Now())},
-				map[string]any{"kind": "member_state", "key": "ada", "op": "changed", "logged_at": stamp(time.Now())})
+				map[string]any{"kind": "member_state", "key": "ada", "op": "changed", "logged_at": stamp(time.Now())},
+				map[string]any{"kind": "source", "key": "x", "op": "changed", "logged_at": stamp(time.Now())})
 			w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
 				if strings.HasSuffix(r.URL.Path, "/state") {
 					return problem(503, "service-unavailable", nil)
@@ -1346,14 +1347,14 @@ func TestLanesHoldEachRowOnce(t *testing.T) {
 		w.pass(2 * time.Minute)
 		w.with(func() { w.intercept = nil })
 		w.pass(6 * time.Minute)
-		n := 0
+		n := map[any]int{}
 		for _, row := range w.boardFile().Changes {
 			if row["key"] == "x" {
-				n++
+				n[row["kind"]]++
 			}
 		}
-		if n != 1 {
-			t.Errorf("the lanes hold the row %d times", n)
+		if n["session"] != 1 || n["source"] != 1 {
+			t.Errorf("the lanes hold the rows %v times", n)
 		}
 	})
 }
