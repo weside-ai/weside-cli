@@ -612,6 +612,258 @@ func TestLeavesOutWhatWesideDoesNotTake(t *testing.T) {
 	})
 }
 
+// takeLoad makes weside name the load as accepted, under the version given.
+func (w *world) takeLoad(version string) {
+	w.with(func() {
+		w.accepts["accepts_version"] = version
+		w.accepts["batch"] = append(slices.Clone(w.accepts["batch"].([]string)), "load")
+		nested := w.accepts["nested"].(map[string]any)
+		nested["load"] = []string{"value", "bound_by", "machine", "accounts"}
+		nested["load.accounts.items.windows"] = []string{"hours", "used_percent"}
+	})
+}
+
+// withLoad puts a measurement into d whose load is value.
+func withLoad(d doc, value float64) doc {
+	d["load"] = map[string]any{
+		"value": value, "bound_by": "machine", "machine": map[string]any{"ratio": value},
+		"accounts": map[string]any{"ratio": 0.1, "items": []any{
+			map[string]any{"number": 1, "windows": []any{map[string]any{"hours": 5, "used_percent": 20, "colour": "red"}}},
+		}},
+	}
+	sources := d["sources"].(map[string]any)
+	sources["load_machine"] = map[string]any{"collected_at": stamp(time.Now()), "every_s": 120, "read": true, "gap": nil}
+	sources["load_accounts"] = map[string]any{"collected_at": stamp(time.Now()), "every_s": 600, "read": true, "gap": nil}
+	return d
+}
+
+func loadValue(body map[string]any) any {
+	load, _ := body["load"].(map[string]any)
+	return load["value"]
+}
+
+func (w *world) stateOfA() any {
+	facts, _ := w.items["session/a"]["facts"].(map[string]any)
+	return facts["state"]
+}
+
+// The load goes with batches that go anyway, and its change makes none.
+func TestLoadCausesNoRequest(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.takeLoad("v1")
+		w.write(withLoad(w.newDoc(session("a", "busy")), 0))
+		w.start()
+		if load := mustJSON(w.last()["load"]); !strings.Contains(load, `"used_percent":20`) || strings.Contains(load, "colour") {
+			t.Errorf("the full batch carries %s", load)
+		}
+		for i := range 30 {
+			d := withLoad(w.newDoc(session("a", "busy")), float64(i+1))
+			if i%2 == 1 { // a part that comes and goes is no news either
+				d["sources"].(map[string]any)["load_accounts"].(map[string]any)["gap"] = "warming_up"
+			}
+			w.write(d)
+			w.pass(20 * time.Second)
+		}
+		all := w.sent()
+		if len(all) != 11 {
+			t.Errorf("%d batches in ten minutes in which only the load changed, want 11", len(all))
+		}
+		for i, b := range all[1:] {
+			if got := loadValue(b.body); got != float64(3*(i+1)) || b.body["sources"].(map[string]any)["load_machine"] == nil {
+				t.Errorf("heartbeat %d carries the load %v, want the newest, %d", i+1, got, 3*(i+1))
+			}
+		}
+
+		d := w.newDoc(session("a", "busy"))
+		w.write(d) // says nothing of a load
+		w.pass(time.Minute)
+		if _, named := w.last()["load"]; named || w.load == nil {
+			t.Error("a missing load was sent as null")
+		}
+		d["load"] = nil // the crew measures none any more
+		w.write(d)
+		w.pass(time.Minute)
+		if load, named := w.last()["load"]; !named || load != nil || w.load != nil {
+			t.Error("a load of null was taken for a missing one")
+		}
+	})
+}
+
+// A refused document is not sent again because the load beside it changed.
+func TestLoadSendsNoRefusedDocument(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.takeLoad("v1")
+		odd := 0
+		w.with(func() {
+			w.intercept = func(_ *http.Request, body map[string]any) *http.Response {
+				if strings.Contains(mustJSON(body["items"]), "odd") {
+					odd++
+					return problem(422, "validation-error", map[string]any{"place": "items[0]", "field": "facts.state"})
+				}
+				return nil
+			}
+		})
+		w.write(withLoad(w.newDoc(session("a", "odd")), 0))
+		w.start()
+		for i := range 10 {
+			w.write(withLoad(w.newDoc(session("a", "odd")), float64(i+1)))
+			w.pass(time.Minute)
+		}
+		if odd != 1 {
+			t.Errorf("the refused document went out %d times", odd)
+		}
+	})
+}
+
+// A server that does not name the load gets neither it nor its sources.
+func TestLoadWaitsUntilWesideNamesIt(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.write(withLoad(w.newDoc(session("a", "busy")), 1))
+		w.start()
+		w.write(withLoad(w.newDoc(session("a", "idle")), 2))
+		w.pass(5 * time.Minute)
+		for _, b := range w.sent() {
+			if _, named := b.body["load"]; named || strings.Contains(mustJSON(b.body["sources"]), "load_") {
+				t.Fatalf("sent %s", mustJSON(b.body))
+			}
+		}
+		if w.stateOfA() != "idle" || w.logs("take batch.load yet") != 1 {
+			t.Errorf("weside holds %v, log = %q", w.items, w.logged)
+		}
+		w.takeLoad("v2")
+		w.pass(75 * time.Second) // the stream's heartbeat, then ours
+		if loadValue(w.last()) != 2.0 {
+			t.Errorf("the load did not come once weside named it: %v", w.load)
+		}
+	})
+}
+
+// A refused load is held back alone: the board arrives, and weside hears that
+// the load was not read, never that there is none.
+func TestRefusedLoadHoldsNothingElseBack(t *testing.T) {
+	for _, tt := range []struct {
+		name, field string
+		atStart     bool
+	}{
+		{"in a delta", "load.machine.ratio", false},
+		{"in the first full batch", "load.accounts.items.windows.used_percent", true},
+		{"for one of its sources", "sources.load_accounts.every_s", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			inWorld(t, func(w *world) {
+				w.takeLoad("v1")
+				tried, broken := 0, true
+				w.with(func() {
+					w.intercept = func(_ *http.Request, body map[string]any) *http.Response {
+						if loadValue(body) != 9.0 || !broken {
+							return nil
+						}
+						tried++
+						return problem(422, "validation-error", map[string]any{"place": nil, "field": tt.field})
+					}
+				})
+				if !tt.atStart {
+					w.write(withLoad(w.newDoc(session("a", "busy")), 1))
+					w.start()
+				}
+				w.write(withLoad(w.newDoc(session("a", "idle")), 9))
+				if tt.atStart {
+					w.start()
+				}
+				unread := func(when string) {
+					t.Helper()
+					body := w.last()
+					load, _ := body["load"].(map[string]any)
+					if machine, named := load["machine"]; !named || machine != nil || load["accounts"] != nil || load["value"] != nil {
+						t.Errorf("%s: the load is %v, want one with two null parts", when, body["load"])
+					}
+					for name, every := range map[string]float64{"load_machine": 120, "load_accounts": 600} {
+						source, _ := body["sources"].(map[string]any)[name].(map[string]any)
+						if source["read"] != false || source["gap"] != "failed" || source["every_s"] != every {
+							t.Errorf("%s: %s = %v", when, name, source)
+						}
+					}
+				}
+				w.pass(31 * time.Second)
+				if w.stateOfA() != "idle" {
+					t.Fatal("a refused load keeps the board from being sent")
+				}
+				unread("after the refusal")
+				if b := w.boardFile(); b.Reason != nil {
+					t.Errorf("reason = %+v, but the document is not refused", b.Reason)
+				}
+
+				w.with(func() { w.rev = 0 }) // the next one has to be full
+				w.write(withLoad(w.newDoc(session("a", "blocked")), 9))
+				w.pass(31 * time.Second)
+				if !isFull(w.last()) || w.stateOfA() != "blocked" {
+					t.Fatal("no full state while the load is held back")
+				}
+				unread("in a full batch")
+
+				w.pass(8 * time.Minute)
+				if tried != 1 {
+					t.Errorf("the refused load went out %d times within ten minutes", tried)
+				}
+				w.pass(3 * time.Minute)
+				if tried != 2 {
+					t.Errorf("tried %d times after ten minutes, want one more", tried)
+				}
+				w.with(func() { broken = false })
+				w.pass(12 * time.Minute)
+				if loadValue(w.last()) != 9.0 {
+					t.Error("the load does not come back")
+				}
+			})
+		})
+	}
+}
+
+// During a rollout an older weside may refuse any load although the newer one
+// named it. The load comes back without another version being named.
+func TestLoadRefusedInEveryForm(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.takeLoad("v1")
+		older, tried, asked := true, 0, 0
+		w.with(func() {
+			w.intercept = func(r *http.Request, body map[string]any) *http.Response {
+				if r.URL.Path == "/api/v2/crew" {
+					if asked++; asked == 2 { // a failure of this question disturbs nothing
+						return problem(502, "bad-gateway", nil)
+					}
+				}
+				if _, named := body["load"]; !named || !older {
+					return nil
+				}
+				tried++
+				return problem(422, "validation-error", map[string]any{"place": nil, "field": "load"})
+			}
+		})
+		w.write(withLoad(w.newDoc(session("a", "busy")), 1))
+		w.start()
+		w.pass(50 * time.Second)
+		if w.stateOfA() != "busy" || tried != 2 {
+			t.Fatalf("after %d tries with a load weside holds %v", tried, w.items)
+		}
+		if strings.Contains(mustJSON(w.last()["sources"]), "load_") {
+			t.Error("the load's sources went without it")
+		}
+		w.with(func() { older = false })
+		w.pass(9 * time.Minute)
+		if asked != 1 || w.load != nil {
+			t.Errorf("asked %d times, load %v, before the pause was over", asked, w.load)
+		}
+		w.pass(3 * time.Minute)
+		if b := w.boardFile(); asked != 2 || !b.Reachable {
+			t.Errorf("asked %d times, reason %+v", asked, b.Reason)
+		}
+		w.pass(11 * time.Minute)
+		if asked != 3 || loadValue(w.last()) != 1.0 {
+			t.Errorf("asked %d times, the load is %v", asked, w.load)
+		}
+	})
+}
+
 // During a rollout the stream and the answer can come from two versions.
 func TestAcceptsIsAskedAgainWhileTheVersionsDiffer(t *testing.T) {
 	inWorld(t, func(w *world) {
