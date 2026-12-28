@@ -460,7 +460,7 @@ func (c *carrier) readBoard(ctx context.Context) error {
 	lanes := boardFile{State: map[string]any{}}
 	cursor, _, err := c.readLog(ctx, "", func(page *changesPage) {
 		for _, row := range page.Changes {
-			if kind := row["kind"]; kind == "session" || kind == "carrier" {
+			if kind := row["kind"]; kind == "session" || kind == "carrier" || kind == "source" {
 				lanes.Changes = append(lanes.Changes, row)
 			}
 		}
