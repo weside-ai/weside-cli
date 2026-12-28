@@ -27,8 +27,11 @@ type view struct {
 	sources  map[string]map[string]any
 	readings string // the sources without their times: what counts as a change of them
 	load     *load  // nil: the document has none, or weside takes none
-	digest   [sha256.Size]byte
-	kinds    map[string]kindFields // what weside takes
+	// The two command fields as they go out; nil like load. Neither is in the
+	// digest. A change of the reach makes a batch due, one of the offer does not.
+	commands, reach json.RawMessage
+	digest          [sha256.Size]byte
+	kinds           map[string]kindFields // what weside takes
 }
 
 type viewItem struct {
@@ -71,6 +74,8 @@ func newView(doc *document, a *accepts, leftOut func(string)) *view {
 	}
 	readings := map[string]any{}
 	v.load = newLoad(doc, a, leftOut)
+	v.commands = newCommandField(doc.Commands, fieldCommands, a, leftOut)
+	v.reach = newCommandField(doc.CommandReach, fieldReach, a, leftOut)
 	for name, source := range doc.Sources {
 		if _, ok := loadSources[name]; ok {
 			continue // goes with the load, and is no news either
@@ -98,6 +103,47 @@ func newView(doc *document, a *accepts, leftOut func(string)) *view {
 	h.Write([]byte(v.members + v.settings + v.readings))
 	h.Sum(v.digest[:0])
 	return v
+}
+
+// The two command fields of the batch.
+const (
+	fieldCommands = "commands"
+	fieldReach    = "command_reach"
+)
+
+// commandPaths are the paths inside each command field. A field goes out only
+// when weside names every one of them.
+var commandPaths = map[string][]string{
+	fieldCommands: {fieldCommands},
+	fieldReach:    {fieldReach, fieldReach + ".sessions", fieldReach + ".versions"},
+}
+
+// newCommandField cuts one command field to what weside takes, nil for none.
+func newCommandField(raw json.RawMessage, field string, a *accepts, leftOut func(string)) json.RawMessage {
+	if raw == nil {
+		return nil
+	}
+	if !slices.Contains(a.Batch, field) {
+		leftOut("batch." + field)
+		return nil
+	}
+	for _, path := range commandPaths[field] {
+		if _, named := a.Nested[path]; !named {
+			leftOut("nested." + path)
+			return nil
+		}
+	}
+	var value any
+	_ = json.Unmarshal(raw, &value) // it was read as JSON with the document
+	if runs, ok := value.(map[string]any); ok && field == fieldReach {
+		// Keyed by entry id, which adds nothing to the path, as a list does not.
+		for id, run := range runs {
+			runs[id] = a.within(field, run, leftOut)
+		}
+	} else {
+		value = a.within(field, value, leftOut)
+	}
+	return json.RawMessage(mustJSON(value))
 }
 
 // loadSources are the two sources that tell the load's age, with the seconds
@@ -185,6 +231,7 @@ type confirmed struct {
 	skipped           map[itemKey]string
 	members, settings string
 	readings          string
+	reach             string
 }
 
 // batch is one request to weside and what its yes confirms.
@@ -218,7 +265,7 @@ func (v *view) sees(kind, source string) bool {
 func (v *view) delta(base *confirmed) news {
 	n := news{next: &confirmed{
 		items: make(map[itemKey]viewItem, len(v.items)), skipped: map[itemKey]string{},
-		members: v.members, settings: v.settings, readings: v.readings,
+		members: v.members, settings: v.settings, readings: v.readings, reach: string(v.reach),
 	}}
 	for _, key := range v.order {
 		it := v.items[key]
@@ -244,8 +291,11 @@ func (v *view) delta(base *confirmed) news {
 	if v.members == "" {
 		n.next.members = base.members
 	}
+	if v.reach == nil {
+		n.next.reach = base.reach
+	}
 	n.changed = len(n.items) > 0 || len(n.removed) > 0 || n.next.members != base.members ||
-		v.settings != base.settings || v.readings != base.readings
+		v.settings != base.settings || v.readings != base.readings || n.next.reach != base.reach
 	return n
 }
 
@@ -256,7 +306,7 @@ func (v *view) delta(base *confirmed) news {
 func (v *view) whole(state map[string]any) news {
 	n := news{changed: true, next: &confirmed{
 		items: make(map[itemKey]viewItem, len(v.items)), skipped: map[itemKey]string{},
-		members: v.members, settings: v.settings, readings: v.readings,
+		members: v.members, settings: v.settings, readings: v.readings, reach: string(v.reach),
 	}}
 	open := map[string]bool{}
 	for _, it := range objects(state["items"]) {
@@ -305,7 +355,19 @@ type refusal struct {
 	place, field any
 	digest       [sha256.Size]byte // of the document that is not sent again
 	told         bool
-	ofLoad       bool
+	// alone: it names a field that is held back by itself.
+	alone bool
+}
+
+// namesCommandField returns the command field the refusal is about, "" for none.
+func (r *refusal) namesCommandField() string {
+	if r.place == nil {
+		name, _, _ := strings.Cut(str(r.field), ".")
+		if name == fieldCommands || name == fieldReach {
+			return name
+		}
+	}
+	return ""
 }
 
 // namesLoad reports whether the refusal is about the load or one of its two
@@ -323,8 +385,8 @@ func (r *refusal) namesLoad() bool {
 	return ok && loadSources[name] != 0
 }
 
-// ofDocument is false for a refused answer and a refused load, which are held
-// back alone.
+// ofDocument is false for a refused answer, load or command field, which are
+// held back alone.
 func (r *refusal) ofDocument() bool { return r.digest != [sha256.Size]byte{} }
 
 // answer is an entry's result as the applier laid it down.

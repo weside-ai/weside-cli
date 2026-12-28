@@ -141,6 +141,10 @@ type document struct {
 	Members    []map[string]any          `json:"members"` // nil: not read, not the same as none
 	Settings   map[string]any            `json:"settings"`
 	Load       json.RawMessage           `json:"load"` // nil: not there; null: the crew measures none
+	// Commands is what the machine offers now, CommandReach how far each run of
+	// one has come. nil: not there, which an empty one is not.
+	Commands     json.RawMessage `json:"commands"`
+	CommandReach json.RawMessage `json:"command_reach"`
 }
 
 type item struct {

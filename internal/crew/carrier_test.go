@@ -1730,3 +1730,173 @@ func TestEntryOfAnUnknownKind(t *testing.T) {
 		}
 	})
 }
+
+// takeCommands makes weside name of the two command fields those given.
+func (w *world) takeCommands(version string, fields ...string) {
+	w.with(func() {
+		w.accepts["accepts_version"] = version
+		w.accepts["batch"] = append(slices.Clone(w.accepts["batch"].([]string)), fields...)
+		nested := w.accepts["nested"].(map[string]any)
+		nested["commands"] = []string{"name", "options", "reaches", "answered_by"}
+		nested["command_reach"] = []string{"sessions", "versions"}
+		nested["command_reach.sessions"] = []string{"id", "name", "workers", "arrived_at"}
+		nested["command_reach.versions"] = []string{"name", "before", "after", "failed"}
+	})
+}
+
+// withCommands puts an offer and the course of one run into d.
+func withCommands(d doc, offered string, workers int) doc {
+	d["commands"] = []any{map[string]any{
+		"name": offered, "options": []any{}, "reaches": 3, "answered_by": "line", "colour": "red",
+	}}
+	d["command_reach"] = map[string]any{"e1": map[string]any{
+		"sessions": []any{map[string]any{"id": "a", "name": "n", "workers": workers, "arrived_at": nil, "colour": "red"}},
+		"versions": []any{map[string]any{"name": "t", "before": "1", "after": "2", "failed": false, "colour": "red"}},
+		"colour":   "red",
+	}}
+	return d
+}
+
+func TestCommandFieldsGoAsFarAsWesideNamesThem(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		taken []string
+	}{
+		{"neither", nil},
+		{"the offer", []string{"commands"}},
+		{"the course", []string{"command_reach"}},
+		{"both", []string{"commands", "command_reach"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			inWorld(t, func(w *world) {
+				w.takeCommands("v1", tt.taken...)
+				w.write(withCommands(w.newDoc(session("a", "busy")), "state", 1))
+				w.start()
+				body := w.last()
+				for _, field := range []string{"commands", "command_reach"} {
+					sent, named := body[field]
+					if named != slices.Contains(tt.taken, field) || strings.Contains(mustJSON(sent), "colour") {
+						t.Errorf("%s = %s", field, mustJSON(sent))
+					}
+				}
+				if w.stateOfA() != "busy" {
+					t.Error("the board did not arrive")
+				}
+			})
+		})
+	}
+}
+
+func TestCommandFieldWaitsForEveryInnerPath(t *testing.T) {
+	for path, field := range map[string]string{
+		"commands": "commands", "command_reach": "command_reach",
+		"command_reach.sessions": "command_reach", "command_reach.versions": "command_reach",
+	} {
+		t.Run(path, func(t *testing.T) {
+			inWorld(t, func(w *world) {
+				w.takeCommands("v1", "commands", "command_reach")
+				w.with(func() { delete(w.accepts["nested"].(map[string]any), path) })
+				w.write(withCommands(w.newDoc(session("a", "busy")), "state", 1))
+				w.start()
+				body := w.last()
+				if _, named := body[field]; named || w.stateOfA() != "busy" {
+					t.Errorf("%s went out without %s: %s", field, path, mustJSON(body[field]))
+				}
+			})
+		})
+	}
+}
+
+// The offer rides on batches that go anyway; the course of a run makes one due.
+// An empty one is sent, a missing one is not named.
+func TestCommandChangesAndWhatMakesABatchDue(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.takeCommands("v1", "commands", "command_reach")
+		d := withCommands(w.newDoc(session("a", "busy")), "state", 1)
+		w.write(d)
+		w.start()
+
+		before := len(w.sent())
+		d["commands"] = []any{}
+		w.write(d)
+		w.pass(20 * time.Second)
+		if n := len(w.sent()) - before; n != 0 {
+			t.Fatalf("a change of the offer alone made %d batches", n)
+		}
+		w.pass(time.Minute)
+		if got := mustJSON(w.last()["commands"]); got != "[]" {
+			t.Errorf("the emptied offer went as %s", got)
+		}
+
+		before = len(w.sent())
+		d["command_reach"] = withCommands(w.newDoc(), "state", 2)["command_reach"]
+		w.write(d)
+		w.pass(10 * time.Second)
+		if len(w.sent()) != before+1 || !strings.Contains(mustJSON(w.last()["command_reach"]), `"workers":2`) {
+			t.Fatalf("the course did not go at once: %s", mustJSON(w.last()))
+		}
+
+		delete(d, "commands")
+		delete(d, "command_reach")
+		w.write(d)
+		w.pass(2 * time.Minute)
+		for _, field := range []string{"commands", "command_reach"} {
+			if _, named := w.last()[field]; named {
+				t.Errorf("the missing %s was sent", field)
+			}
+		}
+	})
+}
+
+func TestRefusedCommandFieldHoldsNothingElseBack(t *testing.T) {
+	for _, tt := range []struct{ field, place, other string }{
+		{"commands", "commands.name", "command_reach"},
+		{"command_reach", "command_reach.e1.sessions.workers", "commands"},
+	} {
+		t.Run(tt.field, func(t *testing.T) {
+			inWorld(t, func(w *world) {
+				w.takeCommands("v1", "commands", "command_reach")
+				tried, broken := 0, true
+				w.with(func() {
+					w.intercept = func(_ *http.Request, body map[string]any) *http.Response {
+						if _, named := body[tt.field]; !named || !broken {
+							return nil
+						}
+						tried++
+						return problem(422, "validation-error", map[string]any{"place": nil, "field": tt.place})
+					}
+				})
+				w.write(withCommands(w.newDoc(session("a", "idle")), "state", 1))
+				w.start()
+				w.pass(31 * time.Second)
+				body := w.last()
+				if _, named := body[tt.field]; named || body[tt.other] == nil || w.stateOfA() != "idle" {
+					t.Fatalf("after the refusal: %s", mustJSON(body))
+				}
+				if b := w.boardFile(); b.Reason != nil {
+					t.Errorf("reason = %+v, but the document is not refused", b.Reason)
+				}
+				// A change of a held field makes no batch that would go without it.
+				before := len(w.sent())
+				offered, workers := "resume", 1
+				if tt.field == "command_reach" {
+					offered, workers = "state", 2
+				}
+				w.write(withCommands(w.newDoc(session("a", "idle")), offered, workers))
+				w.pass(20 * time.Second)
+				if n := len(w.sent()) - before; n != 0 {
+					t.Errorf("a change while %s is held made %d batches", tt.field, n)
+				}
+				w.pass(8 * time.Minute)
+				if tried != 1 {
+					t.Errorf("the refused field went out %d times within ten minutes", tried)
+				}
+				w.with(func() { broken = false })
+				w.pass(4 * time.Minute)
+				if _, named := w.last()[tt.field]; !named {
+					t.Error("the field does not come back")
+				}
+			})
+		})
+	}
+}
