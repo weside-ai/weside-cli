@@ -1876,6 +1876,17 @@ func TestRefusedCommandFieldHoldsNothingElseBack(t *testing.T) {
 				if b := w.boardFile(); b.Reason != nil {
 					t.Errorf("reason = %+v, but the document is not refused", b.Reason)
 				}
+				// A change of a held field makes no batch that would go without it.
+				before := len(w.sent())
+				offered, workers := "resume", 1
+				if tt.field == "command_reach" {
+					offered, workers = "state", 2
+				}
+				w.write(withCommands(w.newDoc(session("a", "idle")), offered, workers))
+				w.pass(20 * time.Second)
+				if n := len(w.sent()) - before; n != 0 {
+					t.Errorf("a change while %s is held made %d batches", tt.field, n)
+				}
 				w.pass(8 * time.Minute)
 				if tried != 1 {
 					t.Errorf("the refused field went out %d times within ten minutes", tried)

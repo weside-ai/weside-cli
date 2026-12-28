@@ -807,11 +807,19 @@ func (c *carrier) compose(now time.Time) *batch {
 	b := &batch{results: []string{}}
 	var n news
 	silent := c.refused != nil && c.refused.digest == c.view.digest
+	v := c.view
+	if now.Before(c.heldUntil[fieldReach]) {
+		// A held reach makes no batch due and is not confirmed: it goes once the
+		// pause ends.
+		unheld := *v
+		unheld.reach = nil
+		v = &unheld
+	}
 	switch {
 	case silent:
 		b.full = c.revision == 0
 	case c.base != nil:
-		n = c.view.delta(c.base)
+		n = v.delta(c.base)
 		if len(n.items) > maxDeltaItems || len(n.removed) > maxDeltaItems {
 			c.base, c.synced = nil, false
 			return nil
@@ -822,7 +830,7 @@ func (c *carrier) compose(now time.Time) *batch {
 		c.synced = false
 		return nil
 	default:
-		n, b.full = c.view.whole(c.board.State), true
+		n, b.full = v.whole(c.board.State), true
 	}
 	b.content = n.next
 	if b.content != nil {
