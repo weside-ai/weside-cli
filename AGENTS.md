@@ -113,8 +113,9 @@ WA-XXX
 
 `WA-XXX` is mandatory once a ticket exists; bot commits and small `docs:`/`chore:` commits without a ticket omit it.
 
-This repository is public, its commits and PR texts too: they say only what an outside reader needs. Origin, quotes,
-names and internal findings go to the ticket; the ticket key may stay.
+This repository is public, its commits, PR texts and PR comments too: they say how the thing behaves and what an
+outside reader needs, never which gap or brake is behind it. Origin, quotes, names and internal findings go to the
+ticket; the ticket key may stay. A security verdict there names only the verdict and the head it read.
 
 **Branch protection on main:** PR required; required checks `lint`, `test`, `build (linux, amd64)`, `security`, `claude-review`.
 
