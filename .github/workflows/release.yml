@@ -23,3 +23,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+  # Red here means the published release cannot be installed with the README line.
+  install:
+    needs: release
+    uses: ./.github/workflows/install.yml

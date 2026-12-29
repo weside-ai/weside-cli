@@ -138,6 +138,8 @@ rm -rf /tmp/weside-release
 weside version  # verify
 ```
 
+`scripts/install.sh` (the README's `curl | sh` line, loaded from `main`) builds the archive name itself. `.github/workflows/install.yml` runs it against the latest real release on every PR and after every release; `scripts/install_test.sh` covers its failures.
+
 **Do NOT use `go install`** — it doesn't inject version ldflags (`weside version` shows "dev").
 
 `npm/package.json` carries its own `version` field, but the workflow overwrites it from the tag — bumping it by hand is unnecessary and drifts.
