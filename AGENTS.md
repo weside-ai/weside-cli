@@ -113,6 +113,9 @@ WA-XXX
 
 `WA-XXX` is mandatory once a ticket exists; bot commits and small `docs:`/`chore:` commits without a ticket omit it.
 
+This repository is public, its commits and PR texts too: they say only what an outside reader needs. Origin, quotes,
+names and internal findings go to the ticket; the ticket key may stay.
+
 **Branch protection on main:** PR required; required checks `lint`, `test`, `build (linux, amd64)`, `security`, `claude-review`.
 
 > `security` (govulncheck) is **blocking** — there is no `continue-on-error` in `.github/workflows/ci.yml`. A vulnerability in a *called* code path fails the PR, so a dependency bump is part of the fix.
