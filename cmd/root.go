@@ -67,6 +67,11 @@ func Execute() {
 func init() {
 	cobra.OnInitialize(initConfig)
 
+	// Declared here so that cobra does not claim -v for it.
+	rootCmd.Version = version
+	rootCmd.SetVersionTemplate("weside {{.Version}}\n")
+	rootCmd.Flags().Bool("version", false, "print the version")
+
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default is ~/.weside/config.yaml)")
 	rootCmd.PersistentFlags().BoolVar(&jsonOut, "json", false, "output as JSON")
 	rootCmd.PersistentFlags().BoolVar(&verbose, "verbose", false, "enable verbose output")
