@@ -116,6 +116,7 @@ WA-XXX
 This repository is public, its commits, PR texts and PR comments too: they say how the thing behaves and what an
 outside reader needs, never which gap or brake is behind it. Origin, quotes, names and internal findings go to the
 ticket; the ticket key may stay. A security verdict there names only the verdict and the head it read.
+A command for a new feature merges once the feature is live.
 
 **Branch protection on main:** PR required; required checks `lint`, `test`, `build (linux, amd64)`, `security`, `claude-review`.
 
