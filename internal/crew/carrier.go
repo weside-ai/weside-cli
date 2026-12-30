@@ -25,6 +25,9 @@
 //     tried again after the same pause.
 //   - network, 429, 5xx: growing pauses up to five minutes. The next send carries the
 //     newest state, so a value overwritten meanwhile is not in weside's history.
+//   - no login any more, or one of another account than the carrier was started
+//     for: the stream ends at the next look and nothing is sent until that login
+//     is there again.
 //   - an answer no retry repairs (login, second factor, no such circle, another
 //     machine's board): said once, then silence until the cause may have gone
 //     (released).
@@ -83,6 +86,12 @@ type Options struct {
 	Renew func(rejected string) error
 	// LoginFile is where a new login is written.
 	LoginFile string
+	// SignedIn names the account of the login that is there now, without a request
+	// (auth.SignedInAccount). A login that is gone, or of another account than
+	// Account, ends the stream and the sending until the right one is there.
+	SignedIn func() (account string, err error)
+	// Account is the only one to send for; "" takes whoever is signed in.
+	Account string
 	// ConfigFile may change while the carrier runs; Reload then reads it again and
 	// reports whether it names another API, whose board is another one: the
 	// carrier ends. ConfigFile may be "".
@@ -108,7 +117,7 @@ func Run(ctx context.Context, opts *Options) error {
 		events: make(chan event, eventRoom), receipts: map[string]bool{},
 		settled: map[string]bool{}, held: map[string]bool{}, told: map[string]bool{},
 		heldUntil: map[string]time.Time{},
-		program:   watch(opts.Binary), config: watch(opts.ConfigFile),
+		program:   Watch(opts.Binary), config: Watch(opts.ConfigFile),
 	}
 	defer c.streams.Wait()
 	defer c.closeStream()
@@ -155,8 +164,8 @@ type carrier struct {
 	docProblem *Reason // a version we do not know
 	docGone    bool    // at the last look
 	noDocument bool
-	program    watched
-	config     watched
+	program    *Watched
+	config     *Watched
 
 	// What goes out.
 	accepts    *accepts
@@ -192,6 +201,7 @@ type carrier struct {
 	in, out       backoff
 	inErr, outErr *Reason
 	final         *Reason
+	loginWrong    bool // final holds as long as loginProblem says so
 	login         mark // of its file, before the last request
 	token         string
 	dirty         bool // the board file is to be written
@@ -214,25 +224,25 @@ func (b *backoff) fail(now time.Time, atLeast time.Duration) {
 
 // step does whatever is due. It reports true when the carrier has to end.
 func (c *carrier) step(ctx context.Context) (done bool, err error) {
-	if c.program.changed() {
+	if c.program.Changed() {
 		c.opts.Log("the installed CLI changed, ending")
 		return true, nil
 	}
-	if c.config.changed() {
+	if c.config.Changed() {
 		if c.opts.Reload() {
 			c.opts.Log("the API URL changed, ending")
 			return true, nil
 		}
 		// Whatever failed may work with the new settings; only the board's place
 		// is not a matter of them.
-		if c.final != nil && c.final.Code != reasonOtherMachine {
-			c.final = nil
+		if c.final != nil && c.final.Code != ReasonOtherMachine {
+			c.final, c.loginWrong = nil, false
 		}
 		c.in, c.out = backoff{}, backoff{}
 	}
 	c.readDocument()
 	c.readID()
-	if c.final != nil && !c.released() {
+	if c.final != nil && !c.loginWrong && !c.released() {
 		return false, nil
 	}
 	if c.doc == nil && c.docProblem == nil {
@@ -245,6 +255,15 @@ func (c *carrier) step(ctx context.Context) (done bool, err error) {
 	if c.id == "" {
 		c.sayOnce("this machine has no id yet; waiting for the crew's collector")
 		return false, nil
+	}
+	if r := c.loginProblem(); r != nil {
+		if c.final == nil || c.final.Code != r.Code {
+			return false, c.haltLogin(r)
+		}
+		return false, nil
+	}
+	if c.loginWrong {
+		c.final, c.loginWrong, c.dirty = nil, false, true
 	}
 	for _, act := range []func(context.Context) error{c.learn, c.sync, c.send, c.open} {
 		if err := act(ctx); err != nil {
@@ -269,27 +288,6 @@ func (c *carrier) withoutDocument() {
 	c.inErr, c.outErr = nil, nil
 }
 
-// watched is a file someone else replaces.
-type watched struct {
-	path     string
-	is, seen mark
-}
-
-func watch(path string) watched { return watched{path, markOf(path), markOf(path)} }
-
-// changed waits for two equal looks, and for a file that is there: an update
-// may copy slowly or remove the old one first.
-func (w *watched) changed() bool {
-	now := markOf(w.path)
-	settled := now.info != nil && now.same(w.seen)
-	w.seen = now
-	if !settled || now.same(w.is) {
-		return false
-	}
-	w.is = now
-	return true
-}
-
 func (c *carrier) readDocument() {
 	m := markOf(c.files.document())
 	if m.info == nil {
@@ -312,7 +310,7 @@ func (c *carrier) readDocument() {
 	switch {
 	case errors.As(err, &version):
 		known := SchemaVersion
-		c.docProblem = &Reason{Code: reasonVersion, Text: version.Error(), Found: &version.found, Known: &known}
+		c.docProblem = &Reason{Code: ReasonVersion, Text: version.Error(), Found: &version.found, Known: &known}
 		c.doc, c.view, c.dirty = nil, nil, true
 		c.sayOnce(version.Error() + "; nothing is sent")
 	case err != nil:
@@ -349,7 +347,7 @@ func (c *carrier) readID() {
 	c.id = id
 	if !first {
 		c.restart()
-		if c.final != nil && c.final.Code == reasonOtherMachine {
+		if c.final != nil && c.final.Code == ReasonOtherMachine {
 			c.final = nil
 		}
 	}
@@ -366,7 +364,7 @@ func (c *carrier) restart() {
 // released reports whether what ended the sending may have gone. Another
 // machine's board is left to readID.
 func (c *carrier) released() bool {
-	if c.final.Code == reasonOtherMachine {
+	if c.final.Code == ReasonOtherMachine {
 		return false
 	}
 	if markOf(c.opts.LoginFile).same(c.login) {
@@ -382,14 +380,51 @@ func (c *carrier) released() bool {
 // client returns the client of one request. The login's file is marked before
 // it is made: a login saved while the old one is being refused then counts as
 // new (released).
+//
+// The login is looked at again behind Connect, which may have renewed it and
+// taken its time.
 func (c *carrier) client() (*api.Client, error) {
 	c.login = markOf(c.opts.LoginFile)
 	client, err := c.opts.Connect()
-	if err == nil {
-		c.token = client.Token
+	if err != nil {
+		return nil, err
 	}
-	return client, err
+	if r := c.loginProblem(); r != nil {
+		return nil, loginError{r}
+	}
+	if c.opts.Account != "" && auth.Account(client.Token) != c.opts.Account {
+		return nil, loginError{otherAccount()}
+	}
+	c.token = client.Token
+	return client, nil
 }
+
+// loginError is a login that is there or gone, but not one to send with.
+type loginError struct{ reason *Reason }
+
+func (e loginError) Error() string { return e.reason.Text }
+
+func otherAccount() *Reason {
+	return &Reason{Code: ReasonOtherAccount, Text: "another account is signed in than the one this carrier was started for; nothing is sent"}
+}
+
+// loginProblem reads the login that is there now and says why it is not to be
+// used, nil when it is. It is asked at every look and before every request, so
+// a token in memory does not outlive its login. In doubt nothing is sent.
+func (c *carrier) loginProblem() *Reason {
+	account, err := c.opts.SignedIn()
+	switch {
+	case errors.Is(err, auth.ErrLoginRequired):
+		return &Reason{Code: ReasonLogin, Text: loginGone}
+	case err != nil:
+		return &Reason{Code: ReasonLogin, Text: "the login cannot be read; nothing is sent. If it stays so, run: weside auth login"}
+	case c.opts.Account != "" && account != c.opts.Account: // one without a name is another one
+		return otherAccount()
+	}
+	return nil
+}
+
+const loginGone = "the login was revoked or is missing; run: weside auth login"
 
 func (c *carrier) path(rest string) string {
 	return "/crew/" + strconv.Itoa(c.opts.Circle) + rest
@@ -764,7 +799,7 @@ func (c *carrier) receive(data []byte) error {
 	}
 	if !exists(c.files.entry(id)) {
 		entry["document_id"], entry["moved_at"] = c.id, c.movedAt
-		if err := replaceFile(c.files.entry(id), []byte(mustJSON(entry)), true); err != nil {
+		if err := ReplaceFile(c.files.entry(id), []byte(mustJSON(entry)), true); err != nil {
 			return fmt.Errorf("writing an entry: %w", err)
 		}
 	}
@@ -946,6 +981,8 @@ func (c *carrier) stored(b *batch) error {
 	c.revision++
 	c.out = backoff{}
 	c.hasBoard = true
+	at := stamp(time.Now())
+	c.board.SentAt, c.dirty = &at, true
 	if b.content != nil {
 		c.base = b.content
 	}
@@ -1048,16 +1085,19 @@ func (c *carrier) failed(ctx context.Context, err error, pause *backoff, reason 
 	}
 	now := time.Now()
 	var answer *api.Error
+	var login loginError
 	isAnswer := errors.As(err, &answer)
 	switch {
+	case errors.As(err, &login):
+		return c.haltLogin(login.reason)
 	case errors.Is(err, auth.ErrLoginRequired):
-		return c.halt(&Reason{Code: reasonLogin, Text: "the login was revoked or is missing; run: weside auth login"})
+		return c.halt(&Reason{Code: ReasonLogin, Text: loginGone})
 	case api.IsSecondFactorRefusal(err):
-		return c.halt(&Reason{Code: reasonSecondFactor, Text: "the account's second factor does not let this CLI in"})
+		return c.halt(&Reason{Code: ReasonSecondFactor, Text: "the account's second factor does not let this CLI in"})
 	case api.HasType(err, "circle-not-found"):
-		return c.halt(&Reason{Code: reasonNoCircle, Text: "there is no such circle of this account"})
+		return c.halt(&Reason{Code: ReasonNoCircle, Text: "there is no such circle of this account"})
 	case api.HasType(err, "crew-default-circle"):
-		return c.halt(&Reason{Code: reasonNoCircle, Text: "the default circle takes no board; choose a circle of its own"})
+		return c.halt(&Reason{Code: ReasonNoCircle, Text: "the default circle takes no board; choose a circle of its own"})
 	case api.HasType(err, "crew-other-machine"):
 		return c.boardElsewhere(answer)
 	case api.HasType(err, "crew-no-board"):
@@ -1068,7 +1108,7 @@ func (c *carrier) failed(ctx context.Context, err error, pause *backoff, reason 
 	case isAnswer && answer.StatusCode == http.StatusUnauthorized:
 		// The token had time left. Whether the login is gone only a renewal tells.
 		if pause.renewed {
-			return c.halt(&Reason{Code: reasonLogin, Text: "weside rejects the login; run: weside auth login"})
+			return c.halt(&Reason{Code: ReasonLogin, Text: "weside rejects the login; run: weside auth login"})
 		}
 		if err := c.opts.Renew(c.token); err != nil {
 			return c.failed(ctx, err, pause, reason)
@@ -1094,21 +1134,21 @@ func passing(err error) *Reason {
 	var dial *net.OpError
 	switch {
 	case errors.As(err, &answer):
-		return &Reason{Code: reasonServer, Text: fmt.Sprintf("weside answered %d; trying again", answer.StatusCode)}
+		return &Reason{Code: ReasonServer, Text: fmt.Sprintf("weside answered %d; trying again", answer.StatusCode)}
 	case errors.As(err, &dial) && dial.Op == "dial":
-		return &Reason{Code: reasonNetwork, Text: "weside cannot be reached; trying again"}
+		return &Reason{Code: ReasonNetwork, Text: "weside cannot be reached; trying again"}
 	case errors.Is(err, errSilent), errors.As(err, &timeout) && timeout.Timeout():
-		return &Reason{Code: reasonNoAnswer, Text: "weside does not answer; trying again"}
+		return &Reason{Code: ReasonNoAnswer, Text: "weside does not answer; trying again"}
 	case errors.As(err, &transport), errors.Is(err, io.ErrUnexpectedEOF), errors.As(err, &timeout):
-		return &Reason{Code: reasonNetwork, Text: "weside cannot be reached; trying again"}
+		return &Reason{Code: ReasonNetwork, Text: "weside cannot be reached; trying again"}
 	}
-	return &Reason{Code: reasonServer, Text: "weside gave no usable answer; trying again"}
+	return &Reason{Code: ReasonServer, Text: "weside gave no usable answer; trying again"}
 }
 
 // boardElsewhere: another machine has the board. weside has ended every entry
 // it gave us, so none without a result may be applied any more.
 func (c *carrier) boardElsewhere(answer *api.Error) error {
-	r := &Reason{Code: reasonOtherMachine}
+	r := &Reason{Code: ReasonOtherMachine}
 	_ = json.Unmarshal(answer.Extensions["moved_at"], &r.MovedAt)
 	verb := "weside crew move " + strconv.Itoa(c.opts.Circle)
 	if at, err := time.Parse(time.RFC3339, deref(r.MovedAt)); err == nil {
@@ -1130,10 +1170,17 @@ func (c *carrier) boardElsewhere(answer *api.Error) error {
 	return c.halt(r)
 }
 
+// haltLogin ends the sending until loginProblem has none.
+func (c *carrier) haltLogin(r *Reason) error {
+	err := c.halt(r)
+	c.loginWrong = true
+	return err
+}
+
 // halt ends the sending until released.
 func (c *carrier) halt(r *Reason) error {
 	c.restart()
-	c.final, c.inErr, c.outErr = r, nil, nil
+	c.final, c.loginWrong, c.inErr, c.outErr = r, false, nil, nil
 	c.sayReason(r)
 	return nil
 }
@@ -1184,14 +1231,14 @@ func (c *carrier) publish() error {
 	}
 	if c.noDocument && c.final == nil {
 		c.board.Reachable = false
-		c.board.Reason = &Reason{Code: reasonNoDocument, Text: "there is no crew document for this circle; nothing is sent or received"}
+		c.board.Reason = &Reason{Code: ReasonNoDocument, Text: "there is no crew document for this circle; nothing is sent or received"}
 	}
 	if c.board.Reachable {
 		switch {
 		case c.docProblem != nil:
 			c.board.Reason = c.docProblem
 		case c.refused != nil && !c.refused.alone:
-			c.board.Reason = &Reason{Code: reasonRefused, Text: "weside refused the document for its content"}
+			c.board.Reason = &Reason{Code: ReasonRefused, Text: "weside refused the document for its content"}
 		}
 	}
 	if err := c.board.write(c.files.board()); err != nil && !errors.Is(err, fs.ErrPermission) {

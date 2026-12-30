@@ -194,7 +194,12 @@ func TestCrewServeEndsForAnotherAPI(t *testing.T) {
 	if err := viper.ReadInConfig(); err != nil {
 		t.Fatal(err)
 	}
+	crewAccount = "account-one"
+	t.Cleanup(func() { crewAccount = "" })
 	opts, err := crewOptions(41, nil)
+	if err == nil && (opts.Account != "account-one" || opts.SignedIn == nil) {
+		t.Errorf("the carrier is told account %q", opts.Account)
+	}
 	if err != nil || opts.ConfigFile != file {
 		t.Fatalf("crewOptions() watches %q, %v", opts.ConfigFile, err)
 	}

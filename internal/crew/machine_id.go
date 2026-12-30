@@ -91,7 +91,7 @@ func WriteID(path, id string) error {
 }
 
 func writeIDFile(path, id string) error {
-	if err := replaceFile(path, []byte(id+"\n"), true); err != nil {
+	if err := ReplaceFile(path, []byte(id+"\n"), true); err != nil {
 		return fmt.Errorf("writing the machine's id: %w", err)
 	}
 	return nil

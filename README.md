@@ -158,9 +158,19 @@ For the crew of coding agents the [we Plugin](https://github.com/weside-ai/claud
 
 | Command | Description |
 |---------|-------------|
-| `weside crew serve <circle-id>` | Carry the crew's local document to weside and bring the board and its entries back; runs until it is stopped, the CLI is updated or the API URL changes (`--state-dir <dir>`) |
+| `weside crew serve <circle-id>` | Carry the crew's local document to weside and bring the board and its entries back; runs until it is stopped, the CLI is updated or the API URL changes (`--state-dir <dir>`; `--account <id>` sends only while that account is signed in) |
 | `weside crew state <circle-id>` | Show the board as weside has it |
 | `weside crew move <circle-id>` | Give the board to this machine; asks first (`--yes` skips the question) |
+
+On Linux and macOS a background service keeps the board up to date. The plugin's setup installs it when you pick a circle; it uses your full weside sign-in on this machine and starts with the computer where the system allows it.
+
+| Command | Description |
+|---------|-------------|
+| `weside crew service status` | Say whether it runs and weside takes what it sends, and for each fault what to do; exits 0 only when all is well |
+| `weside crew service stop` / `start` | Stop it, also over a restart of the computer, and start it again (`start --at-boot` for a machine without systemd or launchd) |
+| `weside crew service uninstall` | Stop it and remove it; your sign-in, the machine's id and the crew's files stay |
+| `weside crew service log` | Print what the service and its programs said |
+| `weside crew service install --crew-dir <dir> --state-dir <dir> -- <command>` | Register the crew of this machine and start the service; run it again for new values. One crew per machine |
 
 > **What is sent:** the crew's sessions (name, role, state, what they say they do),
 > work items, change requests, open ends, questions to you, the members' own state

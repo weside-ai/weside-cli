@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/weside-ai/weside-cli/internal/filelock"
 )
@@ -79,9 +80,9 @@ func (f files) lock() (release func(), err error) {
 	}, nil
 }
 
-// replaceFile writes a file whole, mode 600 from its first byte. A durable one
+// ReplaceFile writes a file whole, mode 600 from its first byte. A durable one
 // is on disk, name and content, when it returns.
-func replaceFile(path string, data []byte, durable bool) error {
+func ReplaceFile(path string, data []byte, durable bool) error {
 	dir := filepath.Dir(path)
 	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -131,6 +132,28 @@ func (m mark) same(other mark) bool {
 	}
 	return os.SameFile(m.info, other.info) && m.info.Size() == other.info.Size() &&
 		m.info.ModTime().Equal(other.info.ModTime())
+}
+
+// Watched is a file someone else replaces.
+type Watched struct {
+	path     string
+	is, seen mark
+}
+
+// Watch starts from the file as it is now.
+func Watch(path string) *Watched { return &Watched{path, markOf(path), markOf(path)} }
+
+// Changed waits for two equal looks, and for a file that is there: an update
+// may copy slowly or remove the old one first.
+func (w *Watched) Changed() bool {
+	now := markOf(w.path)
+	settled := now.info != nil && now.same(w.seen)
+	w.seen = now
+	if !settled || now.same(w.is) {
+		return false
+	}
+	w.is = now
+	return true
 }
 
 // document is what the collector wrote: always the machine's whole state.
@@ -292,3 +315,34 @@ func exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
 }
+
+// Document is one circle's document as a file: how old it is, not what it says.
+type Document struct {
+	Circle    int
+	WrittenAt time.Time
+}
+
+// Documents lists the documents in a state directory. The collector replaces each
+// one whenever it runs, so the file's own time is its age: the numbers and times
+// inside stand still while nothing changes.
+func Documents(stateDir string) ([]Document, error) {
+	listed, err := os.ReadDir(filepath.Join(stateDir, "crew"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	var found []Document
+	for _, e := range listed {
+		name, ok := strings.CutSuffix(e.Name(), ".json")
+		circle, err := strconv.Atoi(name)
+		if !ok || err != nil || circle <= 0 || strconv.Itoa(circle) != name {
+			continue
+		}
+		if info, err := e.Info(); err == nil && info.Mode().IsRegular() {
+			found = append(found, Document{circle, info.ModTime()})
+		}
+	}
+	return found, nil
+}
+
+// There reports whether the file was there at the last look.
+func (w *Watched) There() bool { return w.seen.info != nil }

@@ -30,6 +30,7 @@ import (
 
 var (
 	crewStateDir string
+	crewAccount  string
 	crewMoveYes  bool
 )
 
@@ -123,6 +124,8 @@ func crewOptions(circle int, log func(string)) (*crew.Options, error) {
 			_, err := auth.RenewToken(rejected)
 			return err
 		},
+		SignedIn:   auth.SignedInAccount,
+		Account:    crewAccount,
 		LoginFile:  auth.NewStorage(apiURL).FilePath(),
 		ConfigFile: configFile,
 		Reload: func() bool {
@@ -335,6 +338,7 @@ those it had already fetched, it stays unclear whether they took effect.
 
 func init() {
 	crewServeCmd.Flags().StringVar(&crewStateDir, "state-dir", "", "the crew's state directory (default: WE_STATE_DIR, else ~/.claude/we-state)")
+	crewServeCmd.Flags().StringVar(&crewAccount, "account", "", "send only while this account is signed in (its id: sub in weside auth token --decode)")
 	crewMoveCmd.Flags().BoolVarP(&crewMoveYes, "yes", "y", false, "move without asking")
 	crewCmd.AddCommand(crewServeCmd, crewStateCmd, crewMoveCmd)
 	rootCmd.AddCommand(crewCmd)
