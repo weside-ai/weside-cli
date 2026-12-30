@@ -9,8 +9,9 @@ path internal/crew/carrier.go
 path cmd/crew*.go
 path internal/auth/**
 path cmd/auth*.go
-# The address in the config decides which stored login is taken.
+# The address, from the config or a flag, decides which stored login is taken.
 path internal/config/**
+path cmd/root.go
 
 # These rules themselves.
 [brake-review]
