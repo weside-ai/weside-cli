@@ -170,7 +170,7 @@ func (s *Service) crewFaults(st *Status, c *Crew, documents []crew.Document, run
 	case missing(c.StateDir):
 		st.fault("state_dir_gone", "The crew's state directory %s is gone. If it was moved, run install again.", c.StateDir)
 	case st.Service != Running:
-	case collector != nil && collector.Code == ExitUnusable && collector.Fails > 0:
+	case collector != nil && collector.Code == ExitUnusable && collector.Fails > 0 && collector.Process.PID == 0:
 		st.fault("plugin", "The plugin that writes the crew's document is missing or too old, so nothing is sent. Update the plugin.")
 	case collector != nil && collector.Fails > 0 && collector.Process.PID == 0:
 		st.fault("collector", "The program that writes the crew's document keeps ending: %s, last at %s. What it said is in: weside crew service log", times(collector.Fails), stamp(collector.EndedAt))

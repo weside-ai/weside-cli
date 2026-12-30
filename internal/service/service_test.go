@@ -487,7 +487,7 @@ func TestPauses(t *testing.T) {
 	if got := end(1, 2*time.Minute); got != 10*time.Second {
 		t.Errorf("after a good run the pause is %v", got)
 	}
-	if got := end(0, time.Second); got != 0 || s.Fails != 0 {
+	if got := end(0, time.Minute); got != 0 || s.Fails != 0 {
 		t.Errorf("after exit 0 the pause is %v", got)
 	}
 }
@@ -578,7 +578,7 @@ func TestANewProgram(t *testing.T) {
 	w.install(w.collector(w.writing())...)
 	r, err := w.load()
 	must(t, err)
-	v := newSupervisor(w.Service, r, w.logFile())
+	v := newSupervisor(w.Service, r, crew.Watch(w.registrationFile()), w.logFile())
 	done := make(chan bool, 1)
 	go func() { done <- v.run(t.Context()) }()
 	w.eventually("a carrier", func() bool { return w.runs(circle) })
@@ -642,6 +642,7 @@ func TestStatus(t *testing.T) {
 		{"well", func(*world, *state) {}, "", ""},
 		{"a short trouble", reason(time.Minute, false, crew.ReasonNetwork), "", ""},
 		{"stopped", func(w *world, _ *state) { r, _ := w.load(); r.Stopped = true; must(w.t, w.save(r)) }, Stopped, "stopped by you"},
+		{"well again after failures", func(_ *world, st *state) { st.Children[0].Code, st.Children[0].Fails = ExitUnusable, 2 }, "", ""},
 		{"killed", func(_ *world, st *state) { st.Service = process{} }, NotRunning, "service start"},
 		{"nothing sent", reason(10*time.Minute, true, ""), "silent", "nothing was sent since 2"},
 		{"signed out", func(w *world, _ *state) { w.login = auth.ErrLoginRequired }, "signed_out", "https://weside.test auth login"},
@@ -731,5 +732,74 @@ func TestMachineID(t *testing.T) {
 	}
 	if hashID("a") == hashID("b") || strings.Contains(hashID("machine"), "machine") {
 		t.Error("hashID()")
+	}
+}
+
+// Children that end while the service ends are nobody's to end twice.
+func TestChildrenEndWithTheService(t *testing.T) {
+	w := newWorld(t)
+	for range 30 {
+		v := &supervisor{service: w.Service, timing: w.timing, log: w.logFile(), ends: make(chan ending, 16)}
+		c := &crewRun{Crew: Crew{Folder: w.folder}, env: []string{"PATH=/usr/bin:/bin"}, carriers: map[int]*slot{}}
+		v.crews = []*crewRun{c}
+		c.collector = &slot{name: "collector", argv: []string{"sleep", "60"}}
+		v.start(c, c.collector)
+		for i := 1; i <= 3; i++ {
+			c.carriers[i] = &slot{name: "carrier", argv: []string{"true"}, childState: childState{Circle: i}}
+			v.start(c, c.carriers[i])
+			<-c.carriers[i].child.done
+		}
+		v.endAll()
+		if c.collector.child != nil && startOf(c.collector.child.PID) != "" {
+			t.Fatal("the collector is left")
+		}
+	}
+}
+
+// Exit 0 means again at once, but not in a loop without a pause.
+func TestAShortRunWaits(t *testing.T) {
+	v := &supervisor{timing: usual, log: &logFile{path: filepath.Join(t.TempDir(), "log")}}
+	s := &slot{name: "collector", childState: childState{Began: time.Now()}}
+	v.ended(ending{s, 0})
+	if got := time.Until(s.NextTry); got < 9*time.Second || got > 10*time.Second {
+		t.Errorf("the next start is in %v", got)
+	}
+}
+
+// A stop given while the service still clears up what an earlier one left.
+func TestAStopDuringTheStart(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.timing.grace = time.Second
+	w.install(w.collector(w.writing())...)
+	cmd := exec.Command("sh", "-c", "trap '' TERM; while :; do sleep 0.1; done")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	must(t, cmd.Start())
+	go func() { _ = cmd.Wait() }()
+	must(t, writeJSON(w.stateFile(), state{SchemaVersion: schemaVersion, Children: []childState{{Folder: w.folder, Process: processOf(cmd.Process.Pid)}}}))
+	time.Sleep(200 * time.Millisecond) // its trap is set
+	done := make(chan error, 1)
+	go func() { _, err := w.Run(context.Background(), nil); done <- err }()
+	time.Sleep(300 * time.Millisecond)
+	must(t, w.Stop())
+	select {
+	case err := <-done:
+		must(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("it runs on")
+	}
+	if w.linesOf("collector.runs") != 0 {
+		t.Error("the collector was started after the stop")
+	}
+}
+
+func TestTheLastWordsOfAChild(t *testing.T) {
+	w := newWorld(t)
+	w.install(w.collector("printf 'no config'; exit 3")...)
+	stop := w.serve()
+	w.eventually("it ended", func() bool { c := w.child(0); return c != nil && c.Fails > 0 })
+	stop()
+	if data, _ := w.Log(); !bytes.Contains(data, []byte("collector: no config\n")) {
+		t.Errorf("the log holds %s", data)
 	}
 }

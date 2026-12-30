@@ -11,8 +11,8 @@
 // document written since the collector was started, so that nothing an earlier
 // one wrote goes out, and ends when its document has not been written for five
 // minutes. A collector that ends with ExitUnusable, or that is not there, ends
-// the crew's carriers. After exit 0 a child starts again at once, else after 10
-// to 240 seconds.
+// the crew's carriers. After exit 0 a child starts again at once, ten
+// seconds after its last start at the earliest, else after 10 to 240 seconds.
 //
 // # What it hands on
 //

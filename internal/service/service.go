@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/weside-ai/weside-cli/internal/crew"
 	"github.com/weside-ai/weside-cli/internal/filelock"
 )
 
@@ -436,8 +437,15 @@ func (s *Service) Run(ctx context.Context, echo io.Writer) (why string, err erro
 	if n := s.clear(); n > 0 {
 		log.line("service", fmt.Sprintf("ended %d programs an earlier service left", n))
 	}
+	// Waiting and clearing took their time: what the person said meanwhile holds.
+	watch := crew.Watch(s.registrationFile())
+	if r, err = s.load(); errors.Is(err, ErrNotInstalled) || err == nil && r.Stopped {
+		return "the service was stopped or removed while it started", nil
+	} else if err != nil {
+		return "", err
+	}
 	log.line("service", "started, version "+s.Version)
-	if !newSupervisor(s, r, log).run(ctx) {
+	if !newSupervisor(s, r, watch, log).run(ctx) {
 		return "", nil
 	}
 	log.close()

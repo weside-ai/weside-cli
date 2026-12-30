@@ -103,10 +103,12 @@ type supervisor struct {
 	askAt        time.Time
 }
 
-func newSupervisor(s *Service, r *registration, log *logFile) *supervisor {
+// newSupervisor takes the registration together with its watch, begun before it
+// was read: a stop given in between is then seen as a change.
+func newSupervisor(s *Service, r *registration, watch *crew.Watched, log *logFile) *supervisor {
 	v := &supervisor{
 		service: s, timing: s.timing, program: r.Program, log: log, ends: make(chan ending, 16), dirty: true,
-		registration: crew.Watch(s.registrationFile()), binary: crew.Watch(r.Program),
+		registration: watch, binary: crew.Watch(r.Program),
 	}
 	for i := range r.Crews {
 		c := &r.Crews[i]
@@ -219,8 +221,9 @@ func (v *supervisor) start(c *crewRun, s *slot) {
 	// started others: without it nobody could tell any more that its group is
 	// ours, so it is left to the next service, which ends the whole group.
 	bound := s != c.collector
-	started, err := startChild(s.argv, c.env, v.service.Home, bound, &lines{log: v.log, who: s.name}, v.timing.grace,
-		func(code int) { v.ends <- ending{s, code} })
+	out := &lines{log: v.log, who: s.name}
+	started, err := startChild(s.argv, c.env, v.service.Home, bound, out, v.timing.grace,
+		func(code int) { out.flush(); v.ends <- ending{s, code} })
 	if err != nil {
 		v.log.line(s.name, "cannot be started: "+err.Error())
 		code := exitNotStarted
@@ -240,8 +243,13 @@ func (v *supervisor) ended(e ending) {
 	v.dirty = true
 	s.child, s.Process, s.EndedAt, s.Code = nil, process{}, now, e.code
 	switch {
-	case s.ending || e.code == 0:
+	case s.ending:
 		s.Fails, s.NextTry = 0, now
+	case e.code == 0: // at once, but a program that always ends early must not spin
+		s.Fails, s.NextTry = 0, now
+		if next := s.Began.Add(v.timing.firstGap); next.After(now) {
+			s.NextTry = next
+		}
 	default:
 		if now.Sub(s.Began) >= v.timing.steady {
 			s.Fails = 0
@@ -285,8 +293,8 @@ func (v *supervisor) endAll() {
 			slots = append(slots, carrier)
 		}
 		for _, s := range slots {
-			if s.child != nil {
-				all.Go(func() { s.child.end(v.timing.grace) })
+			if running := s.child; running != nil { // the loop below clears the slot
+				all.Go(func() { running.end(v.timing.grace) })
 			}
 		}
 	}

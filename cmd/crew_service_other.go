@@ -4,6 +4,7 @@ package cmd
 
 import (
 	"errors"
+	"slices"
 
 	"github.com/spf13/cobra"
 
@@ -17,7 +18,7 @@ var crewServiceCmd = &cobra.Command{
 	Short:              "Keep a crew's board up to date in the background (Linux and macOS)",
 	DisableFlagParsing: true,
 	RunE: func(_ *cobra.Command, args []string) error {
-		if len(args) > 0 && args[0] == "status" {
+		if slices.Contains(args, "status") {
 			ui.PrintJSON(map[string]any{
 				"ok": false, "supported": false, "service": "not_installed", "begins": nil, "version_running": "", "version_installed": "",
 				"crews": []any{}, "faults": []any{map[string]any{"code": "unsupported", "text": noService}}, "warnings": []any{},

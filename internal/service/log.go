@@ -89,6 +89,14 @@ func (w *lines) Write(p []byte) (int, error) {
 	}
 }
 
+// flush writes what the child did not end with a line break.
+func (w *lines) flush() {
+	if len(w.buf) > 0 {
+		w.log.line(w.who, string(w.buf))
+		w.buf = nil
+	}
+}
+
 // Log returns what the service and its children said, oldest first.
 func (s *Service) Log() ([]byte, error) {
 	var all []byte
