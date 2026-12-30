@@ -144,6 +144,12 @@ type outcome struct {
 	At            string          `json:"at"`
 }
 
+// untilAnswered reports whether it stands until the question is closed or
+// answered again, and not for a day.
+func (o *outcome) untilAnswered() bool {
+	return o.Outcome == outcomeChanged || o.Outcome == outcomeRefused
+}
+
 // questionsPage is one page of the questions with their answers.
 type questionsPage struct {
 	Questions    []answeredQuestion `json:"questions"`

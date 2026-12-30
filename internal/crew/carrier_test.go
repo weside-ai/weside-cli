@@ -2600,8 +2600,24 @@ func TestStopBetweenOutcomeAndDeletion(t *testing.T) {
 	})
 }
 
+func TestUnreadableOutcomeHoldsItsAnswerBack(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.stop()
+		w.lay(terminalAnswer(entryA))
+		w.must(ReplaceFile(w.files.outcome(entryA), []byte(`{"outco`), false))
+		w.start()
+		w.pass(time.Minute)
+		if len(w.given) != 0 || !w.waits(entryA) || w.logs("cannot be read; the answer stays") != 1 {
+			t.Errorf("stored %d, waits %v", len(w.given), w.waits(entryA))
+		}
+	})
+}
+
 // Board, outcome, deletion: as long as one of them fails, the next does not come.
 func TestOrderOfAnOutcome(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("no such folder there")
+	}
 	atTheQuestion(t, func(w *world) {
 		w.with(func() {
 			w.ask(theKey, "ship both?", laterAt)
@@ -2612,8 +2628,8 @@ func TestOrderOfAnOutcome(t *testing.T) {
 				return nil
 			}
 		})
-		w.must(os.MkdirAll(filepath.Join(w.files.outcome(entryA), "in the way"), 0o700))
 		w.lay(terminalAnswer(entryA))
+		w.must(os.Chmod(w.files.terminalAnswers(), 0o500)) //nolint:gosec // a folder
 		w.pass(time.Minute)
 		if !w.waits(entryA) {
 			t.Fatal("deleted without the board's new state")
@@ -2623,7 +2639,7 @@ func TestOrderOfAnOutcome(t *testing.T) {
 		if ask, _ := w.boardAsk(); ask != "ship both?" || !w.waits(entryA) {
 			t.Fatalf("the board says %q; the answer waits %v without an outcome", ask, w.waits(entryA))
 		}
-		w.must(os.RemoveAll(w.files.outcome(entryA)))
+		w.must(os.Chmod(w.files.terminalAnswers(), 0o700)) //nolint:gosec // a folder
 		w.pass(maxPause)
 		if w.outcomeOf(entryA)["outcome"] != "changed" || w.waits(entryA) {
 			t.Errorf("outcome %v, waits %v", w.outcomeOf(entryA), w.waits(entryA))
@@ -2743,6 +2759,7 @@ func TestTerminalAnswerFilesThatAreNotSent(t *testing.T) {
 			"another's id":     whole(func(a map[string]any) { a["client_answer_id"] = entryB }),
 			"no question":      whole(func(a map[string]any) { delete(a, "question_key") }),
 			"no kind":          whole(func(a map[string]any) { delete(a, "kind") }),
+			"no zone":          whole(func(a map[string]any) { a["answered_at"] = "2000-01-01T10:00:00" }),
 			"a list of things": "[]",
 		} {
 			w.must(ReplaceFile(w.files.terminalAnswer(entryA), []byte(content), false))
@@ -2795,6 +2812,8 @@ func TestTerminalAnswerIsTriedAgain(t *testing.T) {
 		"500":           func() *http.Response { return problem(500, "internal", nil) },
 		"429":           func() *http.Response { return problem(429, "rate-limit-exceeded", nil) },
 		"408":           func() *http.Response { return problem(408, "timeout", nil) },
+		"about:blank":   func() *http.Response { return reply(403, map[string]any{"type": "about:blank", "status": 403}) },
+		"401":           func() *http.Response { return problem(401, "not-authenticated", nil) }, // the login can be renewed
 		"a proxy":       func() *http.Response { return bare(403) },
 		"factor unread": func() *http.Response { return problem(403, "mfa-required", nil) },
 	} {
@@ -2858,6 +2877,74 @@ func TestTerminalAnswersDoNotWaitForEachOther(t *testing.T) {
 		}
 		if !w.waits(entryA) {
 			t.Error("the other one is gone")
+		}
+	})
+}
+
+// A question weside stumbles over has a pause of its own, however long it grew.
+func TestTerminalAnswerDoesNotWaitOutAnothersPause(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.with(func() {
+			w.ask("weside:8", "and this?", seenAt)
+			w.intercept = func(_ *http.Request, body map[string]any) *http.Response {
+				if body["client_answer_id"] == entryA {
+					return problem(500, "internal", nil)
+				}
+				return nil
+			}
+		})
+		w.lay(terminalAnswer(entryA))
+		w.pass(30 * time.Minute)
+		other := terminalAnswer(entryB)
+		other["question_key"] = "weside:8"
+		w.lay(other)
+		w.pass(2 * time.Second)
+		if len(w.given) != 1 || w.waits(entryB) {
+			t.Error("it waits for the other question's pause")
+		}
+	})
+}
+
+// Taken back while the one before it was on its way.
+func TestTerminalAnswerTakenBackIsNotSent(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.stop()
+		w.with(func() {
+			w.ask("weside:8", "and this?", seenAt)
+			w.intercept = func(_ *http.Request, body map[string]any) *http.Response {
+				if body["client_answer_id"] == entryA {
+					w.must(os.Remove(w.files.terminalAnswer(entryB)))
+				}
+				return nil
+			}
+		})
+		second := terminalAnswer(entryB)
+		second["question_key"] = "weside:8"
+		w.lay(terminalAnswer(entryA))
+		w.lay(second)
+		w.start()
+		w.pass(time.Minute)
+		if len(w.given) != 1 {
+			t.Errorf("%d answers stored, want the first alone", len(w.given))
+		}
+	})
+}
+
+// Both were given offline. The second leaves the question open and is an answer
+// to it all the same, so the word on the first is over.
+func TestOutcomeGoesWithTheNextAnswer(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.offline(func() {
+			w.lay(terminalAnswer(entryA))
+			w.pass(2 * time.Second)
+			second := terminalAnswer(entryB)
+			second["kind"] = "followup"
+			w.lay(second)
+			w.with(func() { w.ask(theKey, "ship both?", laterAt) })
+		})
+		w.pass(time.Minute)
+		if len(w.given) != 1 || w.waits(entryA) || w.outcomeOf(entryA) != nil {
+			t.Errorf("stored %d, outcome of the first %v", len(w.given), w.outcomeOf(entryA))
 		}
 	})
 }
