@@ -40,10 +40,11 @@ func (m systemd) unit() string {
 }
 
 // linger lets the person's services run without a sign-in, where the system
-// allows it without asking.
+// allows it without asking. The name is given because without one logind takes
+// the owner of the caller's session, and a shell need not have one.
 func (m systemd) linger() {
 	if !m.lingers() {
-		_, _ = m.service.system("loginctl", "--no-ask-password", "enable-linger")
+		_, _ = m.service.system("loginctl", "--no-ask-password", "enable-linger", userName())
 	}
 }
 

@@ -386,9 +386,16 @@ func (s *Service) Stop() error {
 // Uninstall ends the service and removes its unit and files. It works on what
 // is there, so a second one finishes what a first could not.
 func (s *Service) Uninstall() (note string, err error) {
-	if r, err := s.load(); err == nil && !r.Stopped {
-		r.Stopped = true
-		_ = s.save(r)
+	if r, err := s.load(); err == nil {
+		if s.copied(r, s.managerNamed(r.Manager)) { // an install after this one would not know
+			if err := s.layIDAside(); err != nil {
+				return "", fmt.Errorf("laying the other machine's id aside: %w", err)
+			}
+		}
+		if !r.Stopped {
+			r.Stopped = true
+			_ = s.save(r)
+		}
 	}
 	managers := s.managers()
 	if s.manager != nil {
@@ -420,7 +427,7 @@ func (s *Service) copied(r *registration, m manager) bool {
 // layIDAside makes room for an id of this machine's own, which the collector
 // makes where none is. weside takes a board from one id only, so this machine is
 // then refused until the person moves the board. Only for a copied home, and
-// before the registration names this machine: after that nothing tells any more.
+// before the registration names this machine or goes: after that nothing tells any more.
 func (s *Service) layIDAside() error {
 	for _, name := range []string{"document_id", "document_id.next"} {
 		if err := os.Rename(s.file(name), s.file(name+".copied")); err != nil && !errors.Is(err, fs.ErrNotExist) {

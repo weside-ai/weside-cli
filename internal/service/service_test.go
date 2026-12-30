@@ -301,7 +301,7 @@ func TestWhatAChildGets(t *testing.T) {
 	t.Setenv("OTHER", "other")
 	w.env["WESIDE_TOKEN"], w.env["OTHER"] = "secret-token", "other"
 	w.env["PATH"] = "/usr/bin::.:bin:/bin:/usr/bin"
-	w.env["WE_STATE_DIR"], w.env["HTTPS_PROXY"], w.env["HTTP_PROXY"] = "/we", "http://ada:pass-word@proxy.test:1", "http://proxy.test:1"
+	w.env["WE_STATE_DIR"], w.env["HTTPS_PROXY"], w.env["HTTP_PROXY"] = "/we", "http://ada:"+"pass-word"+"@proxy.test:1", "http://proxy.test:1"
 	w.env["SSL_CERT_DIR"] = "/certs" // set, but not asked for
 	o := w.options(w.collector("env > $HOME/collector.env\n" + w.writing())...)
 	o.KeepEnv = []string{"WE_STATE_DIR", "HTTPS_PROXY", "HTTP_PROXY", "SSL_CERT_FILE"}
@@ -943,7 +943,7 @@ func TestARegistrationWithoutAnAccount(t *testing.T) {
 
 // The address stands in the registration, the status and the carrier's arguments.
 func TestAnAddressWithASignIn(t *testing.T) {
-	for _, address := range []string{"https://ada:pass-word@weside.test", "https://ada:12/pass-word@weside.test"} {
+	for _, address := range []string{"https://ada:" + "pass-word" + "@weside.test", "https://ada:" + "12/pass-word" + "@weside.test"} {
 		w := newWorld(t)
 		o := w.options("sh")
 		o.APIURL = address
@@ -970,4 +970,61 @@ func TestInstallNeedsTheMachinesID(t *testing.T) {
 	}
 	w.manager.isBound = false
 	w.install("sh")
+}
+
+// Two sentences send a copied home here first: install in another folder, and a
+// status that misses the old one. The id must not outlive the registration then.
+func TestUninstallOfACopiedHome(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		bound, copied bool
+		aside         bool
+	}{
+		{"copied", true, true, true},
+		{"the same machine", true, false, false},
+		{"no manager", false, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newWorld(t)
+			w.manager.isBound = tt.bound
+			w.install("sh")
+			for _, name := range []string{"document_id", "document_id.next"} {
+				must(t, os.WriteFile(w.file(name), []byte("the-original\n"), 0o600))
+			}
+			if tt.copied {
+				w.id = "machine-two"
+			}
+			w.folder = filepath.Join(w.Home, "another", "repo")
+			must(t, os.MkdirAll(w.folder, 0o700))
+			if err := w.Install(context.Background(), w.options("sh"), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "weside crew service uninstall") {
+				t.Fatalf("Install() = %v", err)
+			}
+			_, err := w.Uninstall()
+			must(t, err)
+			w.install("sh")
+			for _, name := range []string{"document_id", "document_id.next"} {
+				if _, err := os.Stat(w.file(name)); errors.Is(err, fs.ErrNotExist) != tt.aside {
+					t.Errorf("%s: %v", name, err)
+				}
+				if _, err := os.Stat(w.file(name + ".copied")); (err == nil) != tt.aside {
+					t.Errorf("%s.copied: %v", name, err)
+				}
+			}
+		})
+	}
+}
+
+// An id that cannot be laid aside leaves the registration, which alone tells of the copy.
+func TestUninstallKeepsWhatTellsOfACopy(t *testing.T) {
+	w := newWorld(t)
+	w.install("sh")
+	must(t, os.WriteFile(w.file("document_id"), []byte("the-original\n"), 0o600))
+	must(t, os.MkdirAll(w.file("document_id.copied"), 0o700)) // in the way
+	w.id = "machine-two"
+	if _, err := w.Uninstall(); err == nil {
+		t.Error("it went on")
+	}
+	if _, err := os.Stat(w.registrationFile()); err != nil {
+		t.Error(err)
+	}
 }

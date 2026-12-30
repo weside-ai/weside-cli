@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -34,6 +35,10 @@ func TestLingeringRefused(t *testing.T) {
 	must(t, os.WriteFile(filepath.Join(w.lingerDir, userName()), nil, 0o600))
 	if b := w.Service.manager.begins(); b.When != BeginsBoot || b.Step != "" {
 		t.Errorf("with lingering: %+v", b)
+	}
+	// By name: without one logind asks for the session, which not every shell has.
+	if want := "loginctl --no-ask-password enable-linger " + userName(); !slices.Contains(called, want) {
+		t.Errorf("not called: %q in %q", want, called)
 	}
 	for _, line := range called {
 		if strings.HasPrefix(line, "sudo") {
