@@ -215,7 +215,11 @@ func (v *supervisor) look(c *crewRun) {
 func (v *supervisor) start(c *crewRun, s *slot) {
 	v.dirty = true
 	s.Began, s.ending = time.Now(), false
-	started, err := startChild(s.argv, c.env, v.service.Home, &lines{log: v.log, who: s.name}, v.timing.grace,
+	// A carrier must not send on without the service. The collector may have
+	// started others: without it nobody could tell any more that its group is
+	// ours, so it is left to the next service, which ends the whole group.
+	bound := s != c.collector
+	started, err := startChild(s.argv, c.env, v.service.Home, bound, &lines{log: v.log, who: s.name}, v.timing.grace,
 		func(code int) { v.ends <- ending{s, code} })
 	if err != nil {
 		v.log.line(s.name, "cannot be started: "+err.Error())

@@ -407,12 +407,12 @@ func hasFault(list []Fault, code string) bool {
 func TestAnUnusablePlugin(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
+	w.timing.fresh = time.Minute // the old document stays young
 	w.document(0)
-	w.install(w.collector("[ -e $HOME/old ] && exit 78\n(sleep 0.3; touch $HOME/written) &\nsleep 0.3\n" + w.writing())...)
+	w.install(w.collector("[ -e $HOME/old ] && exit 78\n" + w.writing())...)
 	must(t, os.WriteFile(filepath.Join(w.Home, "old"), nil, 0o600))
 	w.serve()
-	keep := func() { w.document(0) } // the old document stays young
-	w.eventually("the collector is tried again", func() bool { keep(); return w.linesOf("collector.runs") >= 3 })
+	w.eventually("the collector is tried again", func() bool { return w.linesOf("collector.runs") >= 3 })
 	if w.linesOf("carriers") != 0 {
 		t.Fatal("a carrier was started")
 	}
@@ -525,6 +525,16 @@ func TestLeftovers(t *testing.T) {
 	}
 	if c := w.child(0); c.Process.PID != 0 {
 		t.Errorf("the state still names %+v", c.Process)
+	}
+}
+
+// A state without a number names nobody, least of all this process's own group.
+func TestNoNumberIsNobody(t *testing.T) {
+	for _, pid := range []int{-1, 0, 1} {
+		signalGroup(pid, syscall.SIGTERM) // would end this test
+		if p := (process{pid, startOf(pid)}); pid != 1 && p.leads() || !groupGone(pid) {
+			t.Errorf("%d is somebody", pid)
+		}
 	}
 }
 

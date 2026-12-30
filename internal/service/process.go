@@ -31,9 +31,17 @@ func (p process) leads() bool {
 	return p.alive() && err == nil && group == p.PID
 }
 
-func signalGroup(leader int, sig syscall.Signal) { _ = unix.Kill(-leader, sig) }
+// signalGroup reaches the group of one child. To the system 0 is the caller's own
+// group and 1 is everything, so neither gets through.
+func signalGroup(leader int, sig syscall.Signal) {
+	if leader > 1 {
+		_ = unix.Kill(-leader, sig)
+	}
+}
 
-func groupGone(leader int) bool { return errors.Is(unix.Kill(-leader, 0), unix.ESRCH) }
+func groupGone(leader int) bool {
+	return leader <= 1 || errors.Is(unix.Kill(-leader, 0), unix.ESRCH)
+}
 
 // endGroup ends what is in a group and waits until nothing is.
 func endGroup(leader int, grace time.Duration) {
@@ -66,8 +74,9 @@ type child struct {
 }
 
 // startChild starts a program as the leader of a group of its own. ended is
-// called once, when the program and what is left of its group are gone.
-func startChild(argv, env []string, dir string, out io.Writer, grace time.Duration, ended func(code int)) (*child, error) {
+// called once, when the program and what is left of its group are gone. With
+// bound the system ends the program, and it alone, when the service is killed.
+func startChild(argv, env []string, dir string, bound bool, out io.Writer, grace time.Duration, ended func(code int)) (*child, error) {
 	type started struct {
 		c   *child
 		err error
@@ -80,7 +89,7 @@ func startChild(argv, env []string, dir string, out io.Writer, grace time.Durati
 		defer runtime.UnlockOSThread()
 		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Env, cmd.Dir, cmd.Stdout, cmd.Stderr = env, dir, out, out
-		cmd.SysProcAttr = groupOfItsOwn()
+		cmd.SysProcAttr = groupOfItsOwn(bound)
 		// A program that left the group may hold the output open.
 		cmd.WaitDelay = time.Second
 		if err := cmd.Start(); err != nil {

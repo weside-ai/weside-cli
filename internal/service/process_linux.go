@@ -9,9 +9,12 @@ import (
 	"syscall"
 )
 
-// The kernel ends the child when the service is killed.
-func groupOfItsOwn() *syscall.SysProcAttr {
-	return &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+func groupOfItsOwn(bound bool) *syscall.SysProcAttr {
+	attr := &syscall.SysProcAttr{Setpgid: true}
+	if bound {
+		attr.Pdeathsig = syscall.SIGKILL
+	}
+	return attr
 }
 
 // startOf is the boot and the tick a process was started in, "" when it is gone.

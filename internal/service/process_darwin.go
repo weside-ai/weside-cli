@@ -13,7 +13,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func groupOfItsOwn() *syscall.SysProcAttr { return &syscall.SysProcAttr{Setpgid: true} }
+// The system has no such bond; the next service ends what is left.
+func groupOfItsOwn(bool) *syscall.SysProcAttr { return &syscall.SysProcAttr{Setpgid: true} }
 
 const zombie = 5 // SZOMB of sys/proc.h
 

@@ -24,8 +24,9 @@
 //
 // Each child leads a process group of its own. Ending one means TERM to the
 // group, KILL after ten seconds, and waiting until the group is gone. A program
-// that moved into a session of its own is not part of it and goes on. What a
-// killed service left behind is ended by the next one, by pid and start time.
+// that moved into a session of its own is not part of it and goes on. When
+// the service itself is killed, Linux ends its carriers at once; what else is left
+// is ended by the next service, by pid and start time.
 // When the installed CLI changes, the service ends its children and replaces
 // itself with the new one, in the same process.
 package service
