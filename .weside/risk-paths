@@ -1,0 +1,15 @@
+# Which changes to this repo get a second reader before they merge.
+# Read from the default branch only, so a change to this file is judged by the rules before it.
+# Grammar: a `[section]`, then `path <glob>` lines; `**` crosses directories, `*` does not.
+
+# Which login may send, and what runs unattended with it.
+[trust-loosening]
+path internal/service/**
+path internal/crew/carrier.go
+path cmd/crew*.go
+path internal/auth/**
+path cmd/auth*.go
+
+# These rules themselves.
+[brake-review]
+path .weside/risk-paths
