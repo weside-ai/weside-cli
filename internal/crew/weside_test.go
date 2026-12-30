@@ -509,7 +509,7 @@ func (w *world) newDoc(items ...map[string]any) doc {
 
 func (w *world) write(d doc) {
 	w.t.Helper()
-	w.must(replaceFile(w.files.document(), []byte(mustJSON(d)), false))
+	w.must(ReplaceFile(w.files.document(), []byte(mustJSON(d)), false))
 }
 
 func session(key, state string) map[string]any {

@@ -1,0 +1,44 @@
+name: Service
+# The background service on real systems, against a fake weside: a machine with
+# systemd in a container, and launchd on the hosted macOS machine.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  systemd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ["no lingering", "lingering"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - env:
+          CGO_ENABLED: "0" # the test binary runs in the container too
+          E2E_CONTAINER: "yes"
+          CASE: ${{ matrix.case }}
+        run: go test -tags e2e ./internal/service -run "^TestContainer$/^${CASE// /_}$" -v -timeout 25m
+
+  launchd:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go test ./internal/service ./internal/crew ./cmd
+      - env:
+          E2E_MANAGER: launchd
+        run: go test -tags e2e ./internal/service -run '^TestSystem$' -v -timeout 25m

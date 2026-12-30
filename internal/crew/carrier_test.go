@@ -163,7 +163,7 @@ func TestADayWithRunningTokens(t *testing.T) {
 			w.authFail = func() (*http.Response, error) { return reply(400, map[string]any{"error": "invalid_grant"}), nil }
 		})
 		w.pass(2 * time.Hour)
-		if r := w.boardFile().Reason; r == nil || r.Code != reasonLogin {
+		if r := w.boardFile().Reason; r == nil || r.Code != ReasonLogin {
 			t.Fatalf("reason = %v", r)
 		}
 		var found []string
@@ -195,15 +195,15 @@ func TestFinalAnswers(t *testing.T) {
 		name, code string
 		set        func(*world)
 	}{
-		{"the login was revoked, seen at the renewal", reasonLogin, func(w *world) {
+		{"the login was revoked, seen at the renewal", ReasonLogin, func(w *world) {
 			w.authFail = func() (*http.Response, error) { return reply(400, map[string]any{"error": "invalid_grant"}), nil }
 			w.issued = append(w.issued, "SECRET.e30.sig")
 		}},
-		{"the login is rejected even when renewed", reasonLogin, every(func() *http.Response { return problem(401, "not-authenticated", nil) })},
-		{"a second factor", reasonSecondFactor, every(func() *http.Response { return problem(403, "mfa-client-unsupported", nil) })},
-		{"no such circle", reasonNoCircle, every(func() *http.Response { return problem(404, "circle-not-found", nil) })},
-		{"the default circle", reasonNoCircle, every(func() *http.Response { return problem(409, "crew-default-circle", nil) })},
-		{"another machine's board", reasonOtherMachine, func(w *world) {
+		{"the login is rejected even when renewed", ReasonLogin, every(func() *http.Response { return problem(401, "not-authenticated", nil) })},
+		{"a second factor", ReasonSecondFactor, every(func() *http.Response { return problem(403, "mfa-client-unsupported", nil) })},
+		{"no such circle", ReasonNoCircle, every(func() *http.Response { return problem(404, "circle-not-found", nil) })},
+		{"the default circle", ReasonNoCircle, every(func() *http.Response { return problem(409, "crew-default-circle", nil) })},
+		{"another machine's board", ReasonOtherMachine, func(w *world) {
 			w.owner, w.movedAt = otherID, "2000-01-01T00:00:00+00:00"
 		}},
 	}
@@ -231,7 +231,7 @@ func TestFinalAnswers(t *testing.T) {
 					t.Errorf("the reason was said %d times: %q", n, w.logged)
 				}
 
-				if tt.code == reasonOtherMachine {
+				if tt.code == ReasonOtherMachine {
 					if !strings.Contains(b.Reason.Text, "since 2000-01-01 00:00 UTC") || !strings.Contains(b.Reason.Text, "weside crew move 41") ||
 						deref(b.Reason.MovedAt) != "2000-01-01T00:00:00+00:00" {
 						t.Errorf("reason = %+v", b.Reason)
@@ -312,13 +312,13 @@ func TestPassingTroubleIsRetried(t *testing.T) {
 		name, code string
 		set        func(*world)
 	}{
-		{"no network", reasonNetwork, func(w *world) { w.netErr = errDial }},
-		{"no answer", reasonNoAnswer, func(w *world) { w.netErr = timeoutError{errors.New("late")} }},
-		{"429", reasonServer, status(429)},
-		{"503", reasonServer, status(503)},
-		{"a 404 of a server without the route", reasonServer, status(404)},
-		{"no network at the renewal", reasonNetwork, renewal(nil, errDial)},
-		{"503 at the renewal", reasonServer, renewal(reply(503, nil), nil)},
+		{"no network", ReasonNetwork, func(w *world) { w.netErr = errDial }},
+		{"no answer", ReasonNoAnswer, func(w *world) { w.netErr = timeoutError{errors.New("late")} }},
+		{"429", ReasonServer, status(429)},
+		{"503", ReasonServer, status(503)},
+		{"a 404 of a server without the route", ReasonServer, status(404)},
+		{"no network at the renewal", ReasonNetwork, renewal(nil, errDial)},
+		{"503 at the renewal", ReasonServer, renewal(reply(503, nil), nil)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -933,7 +933,7 @@ func TestRefusedContentIsToldAndWaitsForAChange(t *testing.T) {
 				if odd != 1 || len(w.items) != before {
 					t.Errorf("the refused document went out %d times", odd)
 				}
-				if b := w.boardFile(); !b.Reachable || b.Reason == nil || b.Reason.Code != reasonRefused {
+				if b := w.boardFile(); !b.Reachable || b.Reason == nil || b.Reason.Code != ReasonRefused {
 					t.Errorf("reachable %v, reason %+v", b.Reachable, b.Reason)
 				}
 				if w.logs(`place "items[1]", field "facts.state"`) != 1 {
@@ -1022,7 +1022,7 @@ func TestNothingOfAClosedStreamIsWritten(t *testing.T) {
 		c := &carrier{opts: &w.opts, files: w.files, id: ourID, receipts: map[string]bool{}, told: map[string]bool{}}
 		old := &stream{cancel: func(error) {}, closed: make(chan struct{})}
 		c.stream = old
-		w.must(c.halt(&Reason{Code: reasonOtherMachine, Text: "moved"}))
+		w.must(c.halt(&Reason{Code: ReasonOtherMachine, Text: "moved"}))
 		w.must(c.handle(t.Context(), event{from: old, name: "entry", data: []byte(mustJSON(entry(entryA)))}))
 		if exists(w.files.entry(entryA)) || len(c.receipts) != 0 {
 			t.Error("an entry was taken after the refusal")
@@ -1051,7 +1051,7 @@ func TestMovedHereSendsTheFullStateWithoutARestart(t *testing.T) {
 		))
 		w.start()
 		w.pass(time.Hour)
-		if b := w.boardFile(); b.Reason == nil || b.Reason.Code != reasonOtherMachine {
+		if b := w.boardFile(); b.Reason == nil || b.Reason.Code != ReasonOtherMachine {
 			t.Fatalf("reason = %+v", b.Reason)
 		}
 		n := len(w.sent())
@@ -1134,7 +1134,7 @@ func TestDocumentOfAnUnknownVersion(t *testing.T) {
 			t.Error("something was sent beside a document of an unknown version")
 		}
 		b := w.boardFile()
-		if !b.Reachable || b.Reason == nil || b.Reason.Code != reasonVersion || *b.Reason.Found != 2 || *b.Reason.Known != 1 {
+		if !b.Reachable || b.Reason == nil || b.Reason.Code != ReasonVersion || *b.Reason.Found != 2 || *b.Reason.Known != 1 {
 			t.Fatalf("reachable %v, reason %+v", b.Reachable, b.Reason)
 		}
 		if w.logs("version 2, this CLI knows 1; update the weside CLI") != 1 {
@@ -1159,7 +1159,7 @@ func TestEndsWhenTheProgramChanged(t *testing.T) {
 		if len(w.done) != 0 {
 			t.Fatal("ended without a change")
 		}
-		w.must(replaceFile(w.opts.Binary, []byte("two"), false))
+		w.must(ReplaceFile(w.opts.Binary, []byte("two"), false))
 		w.pass(3 * time.Second)
 		select {
 		case err := <-w.done:
@@ -1314,7 +1314,7 @@ func TestRefusalEndsWithTheVersionThatMadeIt(t *testing.T) {
 		d["sources"].(map[string]any)["claude"].(map[string]any)["depth"] = 3
 		w.write(d)
 		w.pass(2 * time.Minute)
-		if b := w.boardFile(); b.Reason == nil || b.Reason.Code != reasonRefused {
+		if b := w.boardFile(); b.Reason == nil || b.Reason.Code != ReasonRefused {
 			t.Fatalf("reason = %+v", b.Reason)
 		}
 		w.with(func() { // the version before
@@ -1419,7 +1419,7 @@ func TestWithoutADocument(t *testing.T) {
 		if w.requested() != 0 {
 			t.Errorf("%d requests before there was a document", w.requested())
 		}
-		if b := w.boardFile(); b.Reachable || b.Reason == nil || b.Reason.Code != reasonNoDocument || b.ReadAt != nil {
+		if b := w.boardFile(); b.Reachable || b.Reason == nil || b.Reason.Code != ReasonNoDocument || b.ReadAt != nil {
 			t.Errorf("before any contact: %+v", b)
 		}
 		w.write(w.newDoc(session("a", "busy")))
@@ -1439,7 +1439,7 @@ func TestWithoutADocument(t *testing.T) {
 		if exists(w.files.entry(entryA)) {
 			t.Error("an entry was taken")
 		}
-		if b := w.boardFile(); b.Reachable || b.Reason == nil || b.Reason.Code != reasonNoDocument || b.State == nil || last == "" || deref(b.ReadAt) != last {
+		if b := w.boardFile(); b.Reachable || b.Reason == nil || b.Reason.Code != ReasonNoDocument || b.State == nil || last == "" || deref(b.ReadAt) != last {
 			t.Errorf("reachable %v, reason %+v", b.Reachable, b.Reason)
 		}
 		w.write(w.newDoc(session("a", "idle")))
@@ -1463,7 +1463,7 @@ func TestUnreadableEntryStays(t *testing.T) {
 		w.stop()
 		good, err := os.ReadFile(w.files.entry(entryA))
 		w.must(err)
-		w.must(replaceFile(w.files.entry(entryA), good[:len(good)/2], false))
+		w.must(ReplaceFile(w.files.entry(entryA), good[:len(good)/2], false))
 		w.start()
 		w.pass(5 * time.Minute)
 		if !exists(w.files.entry(entryA)) || w.logs("ended with a move") != 0 {
@@ -1473,7 +1473,7 @@ func TestUnreadableEntryStays(t *testing.T) {
 			t.Errorf("log = %q", w.logged)
 		}
 		// Readable again, and of another id: looked at again without a restart.
-		w.must(replaceFile(w.files.entry(entryA), []byte(strings.Replace(string(good), ourID, "lost-machine", 1)), false))
+		w.must(ReplaceFile(w.files.entry(entryA), []byte(strings.Replace(string(good), ourID, "lost-machine", 1)), false))
 		w.pass(20 * time.Second)
 		if exists(w.files.entry(entryA)) || !exists(w.files.stoppedEntry(entryA)) {
 			t.Error("it was not looked at again")
@@ -1669,7 +1669,7 @@ func TestTooLargeADocumentIsNotSentAgain(t *testing.T) {
 		if large != 1 {
 			t.Errorf("sent %d times", large)
 		}
-		if b := w.boardFile(); !b.Reachable || b.Reason == nil || b.Reason.Code != reasonRefused {
+		if b := w.boardFile(); !b.Reachable || b.Reason == nil || b.Reason.Code != ReasonRefused {
 			t.Errorf("reachable %v, reason %+v", b.Reachable, b.Reason)
 		}
 		if w.refused == nil {
@@ -1923,7 +1923,7 @@ func TestSignOutEndsEverythingAtOnce(t *testing.T) {
 		if n := w.requested() - quiet; n != 0 || exists(w.opts.LoginFile) {
 			t.Errorf("%d requests after the sign-out, login file there: %v", n, exists(w.opts.LoginFile))
 		}
-		if b := w.boardFile(); b.Reachable || b.Reason == nil || b.Reason.Code != reasonLogin {
+		if b := w.boardFile(); b.Reachable || b.Reason == nil || b.Reason.Code != ReasonLogin {
 			t.Errorf("reachable %v, reason %+v", b.Reachable, b.Reason)
 		}
 		w.login()
@@ -2030,7 +2030,7 @@ func TestAnotherAccountSendsNothing(t *testing.T) {
 			if n := w.requested() - quiet; n != 0 {
 				t.Errorf("%s: %d requests with another account's login", when, n)
 			}
-			if b := w.boardFile(); b.Reachable || b.Reason == nil || b.Reason.Code != reasonOtherAccount {
+			if b := w.boardFile(); b.Reachable || b.Reason == nil || b.Reason.Code != ReasonOtherAccount {
 				t.Errorf("%s: reachable %v, reason %+v", when, b.Reachable, b.Reason)
 			}
 		}
@@ -2102,10 +2102,10 @@ func TestSentAt(t *testing.T) {
 // In doubt nothing is sent: a login that cannot be read, or that names nobody.
 func TestLoginInDoubt(t *testing.T) {
 	for name, tt := range map[string]struct{ content, code string }{
-		"unreadable":     {`{"access_token": `, reasonLogin},
-		"no token":       {`{}`, reasonLogin},
-		"names nobody":   {`{"access_token": "opaque", "refresh_token": "r"}`, reasonOtherAccount},
-		"damaged claims": {`{"access_token": "a.%%%.c", "refresh_token": "r"}`, reasonOtherAccount},
+		"unreadable":     {`{"access_token": `, ReasonLogin},
+		"no token":       {`{}`, ReasonLogin},
+		"names nobody":   {`{"access_token": "opaque", "refresh_token": "r"}`, ReasonOtherAccount},
+		"damaged claims": {`{"access_token": "a.%%%.c", "refresh_token": "r"}`, ReasonOtherAccount},
 	} {
 		t.Run(name, func(t *testing.T) {
 			inWorld(t, func(w *world) {
@@ -2125,7 +2125,7 @@ func TestLoginInDoubt(t *testing.T) {
 				if b := w.boardFile(); b.Reachable || b.Reason == nil || b.Reason.Code != tt.code {
 					t.Errorf("reachable %v, reason %+v", b.Reachable, b.Reason)
 				}
-				w.must(os.WriteFile(w.opts.LoginFile, good, 0o600))
+				w.must(ReplaceFile(w.opts.LoginFile, good, false))
 				w.pass(20 * time.Second)
 				if b := w.boardFile(); !b.Reachable || w.streams != 1 {
 					t.Errorf("readable again: %+v, %d streams", b.Reason, w.streams)
@@ -2143,7 +2143,7 @@ func TestAnotherAccountDuringARenewal(t *testing.T) {
 		w.write(w.newDoc(session("a", "busy")))
 		w.start()
 		w.pass(20 * time.Second)
-		saved, quiet := make(chan error, 1), -1
+		saved := make(chan error, 1)
 		w.with(func() {
 			w.authFail = func() (*http.Response, error) {
 				w.authFail = nil
@@ -2159,14 +2159,78 @@ func TestAnotherAccountDuringARenewal(t *testing.T) {
 		})
 		w.pass(2 * time.Hour)
 		w.must(<-saved)
-		quiet = w.requested()
+		quiet := w.requested()
 		w.write(w.newDoc(session("a", "idle")))
 		w.pass(time.Hour)
 		if account, err := auth.SignedInAccount(); err != nil || account != "account-two" {
 			t.Errorf("signed in is %q, %v", account, err)
 		}
-		if n := w.requested() - quiet; n != 0 || w.streams != 0 || w.boardFile().Reason.Code != reasonOtherAccount {
+		if n := w.requested() - quiet; n != 0 || w.streams != 0 || w.boardFile().Reason.Code != ReasonOtherAccount {
 			t.Errorf("%d requests, %d streams, %+v", n, w.streams, w.boardFile().Reason)
+		}
+	})
+}
+
+// The login changes while Connect gets the token of a request: that request is
+// not made, neither with the former login's token nor with the new one's.
+func TestLoginChangesWhileConnecting(t *testing.T) {
+	for name, change := range map[string]func(w *world, client *api.Client){
+		"signed out": func(w *world, _ *api.Client) { w.logout() },
+		"another account": func(w *world, _ *api.Client) {
+			w.with(func() { w.account = "account-two" })
+			w.login()
+		},
+		"only the token is another one's": func(w *world, client *api.Client) {
+			w.with(func() {
+				w.account = "account-two"
+				client.Token = w.issue()
+				w.account = "account-one"
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inWorld(t, func(w *world) {
+				w.opts.Account = "account-one"
+				w.write(w.newDoc(session("a", "busy")))
+				connect, change1 := w.opts.Connect, change
+				w.opts.Connect = func() (*api.Client, error) {
+					client, err := connect()
+					if err == nil && change1 != nil {
+						change1(w, client)
+						change1 = nil
+					}
+					return client, err
+				}
+				before := w.requested()
+				w.start() // its first look makes the first request
+				if n := w.requested() - before; n != 0 {
+					t.Errorf("%d requests", n)
+				}
+			})
+		})
+	}
+}
+
+// A copied home whose machine got an id of its own: the document that came with
+// it still names the original's. The board stays the original's until the move.
+func TestACopyWithAnIDOfItsOwn(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.owner = ourID // the original's board
+		w.write(w.newDoc(session("a", "busy")))
+		w.must(WriteID(w.opts.IDFile, otherID))
+		w.start()
+		w.pass(5 * time.Minute)
+		if b := w.boardFile(); b.Reachable || b.Reason == nil || b.Reason.Code != ReasonOtherMachine || !strings.Contains(b.Reason.Text, "weside crew move 41") {
+			t.Fatalf("reachable %v, reason %+v", b.Reachable, b.Reason)
+		}
+		if len(w.items) != 0 {
+			t.Errorf("the original's board took %v", w.items)
+		}
+		w.with(func() { w.owner, w.movedAt = otherID, "2000-01-01T04:00:00Z" }) // weside crew move
+		w.must(WriteID(w.opts.IDFile, otherID))
+		w.pass(20 * time.Second)
+		if b := w.boardFile(); !b.Reachable || b.Reason != nil || len(w.items) == 0 {
+			t.Errorf("after the move: reachable %v, reason %+v, %d lines", b.Reachable, b.Reason, len(w.items))
 		}
 	})
 }

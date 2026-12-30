@@ -8,17 +8,17 @@ import (
 
 // Reason codes of the board file, a closed list both sides know.
 const (
-	reasonNetwork      = "network"
-	reasonNoAnswer     = "no_answer"
-	reasonServer       = "server"
-	reasonLogin        = "login"
-	reasonSecondFactor = "second_factor"
-	reasonNoCircle     = "no_circle"
-	reasonOtherMachine = "other_machine"
-	reasonRefused      = "refused"
-	reasonVersion      = "version"
-	reasonNoDocument   = "no_document"
-	reasonOtherAccount = "other_account"
+	ReasonNetwork      = "network"
+	ReasonNoAnswer     = "no_answer"
+	ReasonServer       = "server"
+	ReasonLogin        = "login"
+	ReasonSecondFactor = "second_factor"
+	ReasonNoCircle     = "no_circle"
+	ReasonOtherMachine = "other_machine"
+	ReasonRefused      = "refused"
+	ReasonVersion      = "version"
+	ReasonNoDocument   = "no_document"
+	ReasonOtherAccount = "other_account"
 )
 
 // Reason says why the board file is not weside's newest word. Its text is ours
@@ -130,7 +130,21 @@ func (b *boardFile) forget(now time.Time) {
 }
 
 func (b *boardFile) write(path string) error {
-	return replaceFile(path, []byte(mustJSON(b)), false)
+	return ReplaceFile(path, []byte(mustJSON(b)), false)
 }
 
 func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339) }
+
+// Report is what a carrier last said about its circle.
+type Report struct {
+	SentAt    time.Time // zero: never
+	Reachable bool
+	Reason    *Reason
+}
+
+// ReadReport reads a circle's board file. A missing one is an empty report.
+func ReadReport(stateDir string, circle int) Report {
+	b := loadBoardFile(newFiles(stateDir, circle).board())
+	at, _ := time.Parse(time.RFC3339, deref(b.SentAt))
+	return Report{SentAt: at, Reachable: b.Reachable, Reason: b.Reason}
+}
