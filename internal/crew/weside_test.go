@@ -73,6 +73,7 @@ type weside struct {
 	authFail  func() (*http.Response, error)
 	renewals  int
 	tokenLife time.Duration
+	account   string // who signs in and whom a renewal is for
 }
 
 type sentBatch struct {
@@ -157,7 +158,7 @@ func (w *weside) token(r *http.Request) (*http.Response, error) {
 
 // issue makes a new access token; only the newest one is taken.
 func (w *weside) issue() string {
-	payload := mustJSON(map[string]any{"exp": time.Now().Add(w.tokenLife).Unix(), "n": len(w.issued)})
+	payload := mustJSON(map[string]any{"exp": time.Now().Add(w.tokenLife).Unix(), "n": len(w.issued), "sub": w.account})
 	token := "SECRET." + base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".sig"
 	w.issued = append(w.issued, token)
 	return token
@@ -382,7 +383,7 @@ func inWorld(t *testing.T, test func(w *world)) {
 
 		server := &weside{
 			t: t, items: map[string]map[string]any{}, sources: map[string]any{}, results: map[string]any{},
-			refresh: "refresh-0", tokenLife: time.Hour,
+			refresh: "refresh-0", tokenLife: time.Hour, account: "account-one",
 			accepts: map[string]any{
 				"accepts_version": "v1", "schema_version": 1,
 				"kinds": map[string]any{
@@ -422,6 +423,7 @@ func inWorld(t *testing.T, test func(w *world)) {
 			},
 			Renew:     func(rejected string) error { _, err := auth.RenewToken(rejected); return err },
 			LoginFile: auth.NewStorage(config.APIURL()).FilePath(),
+			SignedIn:  auth.SignedInAccount,
 			Log: func(line string) {
 				w.with(func() { w.logged = append(w.logged, line) })
 			},
@@ -445,6 +447,11 @@ func (w *world) login() {
 	tokens := &auth.Tokens{AccessToken: w.issue(), RefreshToken: w.refresh}
 	w.mu.Unlock()
 	w.must(auth.NewStorage(config.APIURL()).Save(tokens))
+}
+
+func (w *world) logout() {
+	w.t.Helper()
+	w.must(auth.NewStorage(config.APIURL()).Delete())
 }
 
 func (w *world) start() {

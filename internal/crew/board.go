@@ -18,6 +18,7 @@ const (
 	reasonRefused      = "refused"
 	reasonVersion      = "version"
 	reasonNoDocument   = "no_document"
+	reasonOtherAccount = "other_account"
 )
 
 // Reason says why the board file is not weside's newest word. Its text is ours
@@ -34,6 +35,7 @@ type Reason struct {
 type boardFile struct {
 	SchemaVersion int              `json:"schema_version"`
 	ReadAt        *string          `json:"read_at"`
+	SentAt        *string          `json:"sent_at"` // of the last batch weside confirmed, one without content too
 	Reachable     bool             `json:"reachable"`
 	Reason        *Reason          `json:"reason"`
 	State         map[string]any   `json:"state"`
