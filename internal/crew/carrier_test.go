@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/weside-ai/weside-cli/internal/api"
+	"github.com/weside-ai/weside-cli/internal/auth"
+	"github.com/weside-ai/weside-cli/internal/config"
 )
 
 func TestChangeHeartbeatRestartAndResync(t *testing.T) {
@@ -1899,4 +1901,272 @@ func TestRefusedCommandFieldHoldsNothingElseBack(t *testing.T) {
 			})
 		})
 	}
+}
+
+// AC 11: a sign-out ends the open stream at the next look, not at the next request.
+func TestSignOutEndsEverythingAtOnce(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.write(w.newDoc(session("a", "busy")))
+		w.start()
+		w.pass(20 * time.Second)
+		if w.streams != 1 {
+			t.Fatalf("%d streams", w.streams)
+		}
+		w.logout()
+		quiet := w.requested()
+		w.pass(2 * time.Second)
+		if w.streams != 0 {
+			t.Error("the stream is still open with a token of the login that is gone")
+		}
+		w.write(w.newDoc(session("a", "idle")))
+		w.pass(time.Hour)
+		if n := w.requested() - quiet; n != 0 || exists(w.opts.LoginFile) {
+			t.Errorf("%d requests after the sign-out, login file there: %v", n, exists(w.opts.LoginFile))
+		}
+		if b := w.boardFile(); b.Reachable || b.Reason == nil || b.Reason.Code != reasonLogin {
+			t.Errorf("reachable %v, reason %+v", b.Reachable, b.Reason)
+		}
+		w.login()
+		w.pass(20 * time.Second)
+		if b := w.boardFile(); !b.Reachable || w.streams != 1 {
+			t.Errorf("after a new sign-in: %+v, %d streams", b.Reason, w.streams)
+		}
+	})
+}
+
+// A sign-out while a request is under way: its answer brings nothing back, a
+// rejected token no renewed login either.
+func TestSignOutDuringARequest(t *testing.T) {
+	for name, status := range map[string]int{"stored": 0, "rejected": http.StatusUnauthorized} {
+		t.Run(name, func(t *testing.T) {
+			inWorld(t, func(w *world) {
+				w.write(w.newDoc(session("a", "busy")))
+				w.start()
+				w.pass(20 * time.Second)
+				out := false
+				w.with(func() {
+					w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+						if out || !strings.HasSuffix(r.URL.Path, "/batches") {
+							return nil
+						}
+						out = true
+						w.logout()
+						if status != 0 {
+							return problem(status, "not-authenticated", nil)
+						}
+						return nil
+					}
+				})
+				renewals := w.renewals
+				w.write(w.newDoc(session("a", "idle")))
+				w.pass(20 * time.Second)
+				if !out {
+					t.Fatal("nothing was sent")
+				}
+				quiet := w.requested()
+				w.pass(time.Hour)
+				if n := w.requested() - quiet; n != 0 || w.renewals != renewals || w.streams != 0 || exists(w.opts.LoginFile) {
+					t.Errorf("%d requests, %d renewals, %d streams, login file there: %v",
+						n, w.renewals-renewals, w.streams, exists(w.opts.LoginFile))
+				}
+			})
+		})
+	}
+}
+
+// A sign-out that meets a renewal waits for it and wins.
+func TestSignOutDuringARenewal(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.write(w.newDoc(session("a", "busy")))
+		w.start()
+		w.pass(20 * time.Second)
+		gone := make(chan error, 1)
+		w.with(func() {
+			w.authFail = func() (*http.Response, error) {
+				w.authFail = nil
+				go func() { gone <- auth.NewStorage(config.APIURL()).Delete() }()
+				w.mu.Unlock()
+				time.Sleep(3 * time.Second)
+				w.mu.Lock()
+				w.refresh = "refresh-new"
+				return reply(200, map[string]any{"access_token": w.issue(), "refresh_token": w.refresh}), nil
+			}
+		})
+		w.pass(time.Hour)
+		w.must(<-gone)
+		if exists(w.opts.LoginFile) {
+			t.Error("the renewal wrote the deleted login anew")
+		}
+		quiet := w.requested()
+		w.pass(time.Hour)
+		if n := w.requested() - quiet; n != 0 || w.streams != 0 {
+			t.Errorf("%d requests, %d streams after the sign-out", n, w.streams)
+		}
+	})
+}
+
+// AC 11: fixed to an account, the carrier sends for no other one, whether that
+// one signs in while it runs or was there before.
+func TestAnotherAccountSendsNothing(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.opts.Account = "account-one"
+		w.write(w.newDoc(session("a", "busy")))
+		w.start()
+		w.pass(3 * time.Hour) // renewals of the own login change its file too
+		if b := w.boardFile(); w.renewals == 0 || !b.Reachable || w.streams != 1 {
+			t.Fatalf("%d renewals, %+v, %d streams", w.renewals, b.Reason, w.streams)
+		}
+		w.with(func() { w.account = "account-two" })
+		w.login()
+		quiet := w.requested()
+		w.pass(2 * time.Second)
+		if w.streams != 0 {
+			t.Error("the stream of the former account is still open")
+		}
+		silent := func(when string) {
+			t.Helper()
+			w.write(w.newDoc(session("a", "idle")))
+			w.pass(time.Hour)
+			if n := w.requested() - quiet; n != 0 {
+				t.Errorf("%s: %d requests with another account's login", when, n)
+			}
+			if b := w.boardFile(); b.Reachable || b.Reason == nil || b.Reason.Code != reasonOtherAccount {
+				t.Errorf("%s: reachable %v, reason %+v", when, b.Reachable, b.Reason)
+			}
+		}
+		silent("signed in meanwhile")
+		w.stop()
+		w.start()
+		silent("there from the start")
+
+		w.with(func() { w.account = "account-one" })
+		w.login()
+		w.pass(20 * time.Second)
+		if b := w.boardFile(); !b.Reachable || w.streams != 1 {
+			t.Errorf("after the own sign-in: %+v, %d streams", b.Reason, w.streams)
+		}
+	})
+}
+
+// Without an account named, whoever is signed in sends, and a token from the
+// environment needs no login file.
+func TestNoAccountNamed(t *testing.T) {
+	inWorld(t, func(w *world) {
+		t.Setenv("WESIDE_TOKEN", w.issued[0])
+		w.logout()
+		w.write(w.newDoc(session("a", "busy")))
+		w.start()
+		w.pass(10 * time.Minute)
+		if b := w.boardFile(); !b.Reachable || w.streams != 1 {
+			t.Errorf("%+v, %d streams", b.Reason, w.streams)
+		}
+	})
+}
+
+// sent_at is the last batch weside confirmed, one without content too, and it
+// goes over a restart.
+func TestSentAt(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.write(w.newDoc(session("a", "busy")))
+		w.start()
+		age := func() time.Duration {
+			t.Helper()
+			at, err := time.Parse(time.RFC3339, deref(w.boardFile().SentAt))
+			w.must(err)
+			return time.Since(at)
+		}
+		w.pass(10 * time.Minute)
+		if got := age(); got > time.Minute {
+			t.Errorf("a quiet crew was last sent %v ago", got)
+		}
+		w.with(func() {
+			w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+				if strings.HasSuffix(r.URL.Path, "/batches") {
+					return problem(503, "down", nil)
+				}
+				return nil
+			}
+		})
+		w.pass(10 * time.Minute)
+		if got := age(); got < 9*time.Minute {
+			t.Errorf("refused batches count as sent: %v ago", got)
+		}
+		w.stop()
+		w.start()
+		if got := age(); got < 9*time.Minute {
+			t.Errorf("a restart counts as sent: %v ago", got)
+		}
+	})
+}
+
+// In doubt nothing is sent: a login that cannot be read, or that names nobody.
+func TestLoginInDoubt(t *testing.T) {
+	for name, tt := range map[string]struct{ content, code string }{
+		"unreadable":     {`{"access_token": `, reasonLogin},
+		"no token":       {`{}`, reasonLogin},
+		"names nobody":   {`{"access_token": "opaque", "refresh_token": "r"}`, reasonOtherAccount},
+		"damaged claims": {`{"access_token": "a.%%%.c", "refresh_token": "r"}`, reasonOtherAccount},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inWorld(t, func(w *world) {
+				w.opts.Account = "account-one"
+				w.write(w.newDoc(session("a", "busy")))
+				w.start()
+				w.pass(20 * time.Second)
+				good, err := os.ReadFile(w.opts.LoginFile)
+				w.must(err)
+				w.must(os.WriteFile(w.opts.LoginFile, []byte(tt.content), 0o600))
+				quiet := w.requested()
+				w.write(w.newDoc(session("a", "idle")))
+				w.pass(10 * time.Minute)
+				if n := w.requested() - quiet; n != 0 || w.streams != 0 {
+					t.Errorf("%d requests, %d streams", n, w.streams)
+				}
+				if b := w.boardFile(); b.Reachable || b.Reason == nil || b.Reason.Code != tt.code {
+					t.Errorf("reachable %v, reason %+v", b.Reachable, b.Reason)
+				}
+				w.must(os.WriteFile(w.opts.LoginFile, good, 0o600))
+				w.pass(20 * time.Second)
+				if b := w.boardFile(); !b.Reachable || w.streams != 1 {
+					t.Errorf("readable again: %+v, %d streams", b.Reason, w.streams)
+				}
+			})
+		})
+	}
+}
+
+// Another account signs in while the login is renewed: the renewal keeps that
+// one's login as it is, and nothing is sent with it.
+func TestAnotherAccountDuringARenewal(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.opts.Account = "account-one"
+		w.write(w.newDoc(session("a", "busy")))
+		w.start()
+		w.pass(20 * time.Second)
+		saved, quiet := make(chan error, 1), -1
+		w.with(func() {
+			w.authFail = func() (*http.Response, error) {
+				w.authFail = nil
+				renewed := w.issue()
+				w.account = "account-two"
+				tokens := &auth.Tokens{AccessToken: w.issue(), RefreshToken: "refresh-two"}
+				go func() { saved <- auth.NewStorage(config.APIURL()).Save(tokens) }()
+				w.mu.Unlock()
+				time.Sleep(3 * time.Second)
+				w.mu.Lock()
+				return reply(200, map[string]any{"access_token": renewed, "refresh_token": "refresh-one"}), nil
+			}
+		})
+		w.pass(2 * time.Hour)
+		w.must(<-saved)
+		quiet = w.requested()
+		w.write(w.newDoc(session("a", "idle")))
+		w.pass(time.Hour)
+		if account, err := auth.SignedInAccount(); err != nil || account != "account-two" {
+			t.Errorf("signed in is %q, %v", account, err)
+		}
+		if n := w.requested() - quiet; n != 0 || w.streams != 0 || w.boardFile().Reason.Code != reasonOtherAccount {
+			t.Errorf("%d requests, %d streams, %+v", n, w.streams, w.boardFile().Reason)
+		}
+	})
 }

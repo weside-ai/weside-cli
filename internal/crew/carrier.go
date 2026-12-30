@@ -25,6 +25,9 @@
 //     tried again after the same pause.
 //   - network, 429, 5xx: growing pauses up to five minutes. The next send carries the
 //     newest state, so a value overwritten meanwhile is not in weside's history.
+//   - no login any more, or one of another account than the carrier was started
+//     for: the stream ends at the next look and nothing is sent until that login
+//     is there again.
 //   - an answer no retry repairs (login, second factor, no such circle, another
 //     machine's board): said once, then silence until the cause may have gone
 //     (released).
@@ -83,6 +86,12 @@ type Options struct {
 	Renew func(rejected string) error
 	// LoginFile is where a new login is written.
 	LoginFile string
+	// SignedIn names the account of the login that is there now, without a request
+	// (auth.SignedInAccount). A login that is gone, or of another account than
+	// Account, ends the stream and the sending until the right one is there.
+	SignedIn func() (account string, err error)
+	// Account is the only one to send for; "" takes whoever is signed in.
+	Account string
 	// ConfigFile may change while the carrier runs; Reload then reads it again and
 	// reports whether it names another API, whose board is another one: the
 	// carrier ends. ConfigFile may be "".
@@ -192,6 +201,7 @@ type carrier struct {
 	in, out       backoff
 	inErr, outErr *Reason
 	final         *Reason
+	loginWrong    bool // final holds as long as loginProblem says so
 	login         mark // of its file, before the last request
 	token         string
 	dirty         bool // the board file is to be written
@@ -226,13 +236,13 @@ func (c *carrier) step(ctx context.Context) (done bool, err error) {
 		// Whatever failed may work with the new settings; only the board's place
 		// is not a matter of them.
 		if c.final != nil && c.final.Code != reasonOtherMachine {
-			c.final = nil
+			c.final, c.loginWrong = nil, false
 		}
 		c.in, c.out = backoff{}, backoff{}
 	}
 	c.readDocument()
 	c.readID()
-	if c.final != nil && !c.released() {
+	if c.final != nil && !c.loginWrong && !c.released() {
 		return false, nil
 	}
 	if c.doc == nil && c.docProblem == nil {
@@ -245,6 +255,15 @@ func (c *carrier) step(ctx context.Context) (done bool, err error) {
 	if c.id == "" {
 		c.sayOnce("this machine has no id yet; waiting for the crew's collector")
 		return false, nil
+	}
+	if r := c.loginProblem(); r != nil {
+		if c.final == nil || c.final.Code != r.Code {
+			return false, c.haltLogin(r)
+		}
+		return false, nil
+	}
+	if c.loginWrong {
+		c.final, c.loginWrong, c.dirty = nil, false, true
 	}
 	for _, act := range []func(context.Context) error{c.learn, c.sync, c.send, c.open} {
 		if err := act(ctx); err != nil {
@@ -382,14 +401,51 @@ func (c *carrier) released() bool {
 // client returns the client of one request. The login's file is marked before
 // it is made: a login saved while the old one is being refused then counts as
 // new (released).
+//
+// The login is looked at again behind Connect, which may have renewed it and
+// taken its time.
 func (c *carrier) client() (*api.Client, error) {
 	c.login = markOf(c.opts.LoginFile)
 	client, err := c.opts.Connect()
-	if err == nil {
-		c.token = client.Token
+	if err != nil {
+		return nil, err
 	}
-	return client, err
+	if r := c.loginProblem(); r != nil {
+		return nil, loginError{r}
+	}
+	if c.opts.Account != "" && auth.Account(client.Token) != c.opts.Account {
+		return nil, loginError{otherAccount()}
+	}
+	c.token = client.Token
+	return client, nil
 }
+
+// loginError is a login that is there or gone, but not one to send with.
+type loginError struct{ reason *Reason }
+
+func (e loginError) Error() string { return e.reason.Text }
+
+func otherAccount() *Reason {
+	return &Reason{Code: reasonOtherAccount, Text: "another account is signed in than the one this carrier was started for; nothing is sent"}
+}
+
+// loginProblem reads the login that is there now and says why it is not to be
+// used, nil when it is. It is asked at every look and before every request, so
+// a token in memory does not outlive its login. In doubt nothing is sent.
+func (c *carrier) loginProblem() *Reason {
+	account, err := c.opts.SignedIn()
+	switch {
+	case errors.Is(err, auth.ErrLoginRequired):
+		return &Reason{Code: reasonLogin, Text: loginGone}
+	case err != nil:
+		return &Reason{Code: reasonLogin, Text: "the login cannot be read; nothing is sent. If it stays so, run: weside auth login"}
+	case c.opts.Account != "" && account != c.opts.Account: // one without a name is another one
+		return otherAccount()
+	}
+	return nil
+}
+
+const loginGone = "the login was revoked or is missing; run: weside auth login"
 
 func (c *carrier) path(rest string) string {
 	return "/crew/" + strconv.Itoa(c.opts.Circle) + rest
@@ -946,6 +1002,8 @@ func (c *carrier) stored(b *batch) error {
 	c.revision++
 	c.out = backoff{}
 	c.hasBoard = true
+	at := stamp(time.Now())
+	c.board.SentAt, c.dirty = &at, true
 	if b.content != nil {
 		c.base = b.content
 	}
@@ -1048,10 +1106,13 @@ func (c *carrier) failed(ctx context.Context, err error, pause *backoff, reason 
 	}
 	now := time.Now()
 	var answer *api.Error
+	var login loginError
 	isAnswer := errors.As(err, &answer)
 	switch {
+	case errors.As(err, &login):
+		return c.haltLogin(login.reason)
 	case errors.Is(err, auth.ErrLoginRequired):
-		return c.halt(&Reason{Code: reasonLogin, Text: "the login was revoked or is missing; run: weside auth login"})
+		return c.halt(&Reason{Code: reasonLogin, Text: loginGone})
 	case api.IsSecondFactorRefusal(err):
 		return c.halt(&Reason{Code: reasonSecondFactor, Text: "the account's second factor does not let this CLI in"})
 	case api.HasType(err, "circle-not-found"):
@@ -1130,10 +1191,17 @@ func (c *carrier) boardElsewhere(answer *api.Error) error {
 	return c.halt(r)
 }
 
+// haltLogin ends the sending until loginProblem has none.
+func (c *carrier) haltLogin(r *Reason) error {
+	err := c.halt(r)
+	c.loginWrong = true
+	return err
+}
+
 // halt ends the sending until released.
 func (c *carrier) halt(r *Reason) error {
 	c.restart()
-	c.final, c.inErr, c.outErr = r, nil, nil
+	c.final, c.loginWrong, c.inErr, c.outErr = r, false, nil, nil
 	c.sayReason(r)
 	return nil
 }
