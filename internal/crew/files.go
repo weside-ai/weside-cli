@@ -57,6 +57,18 @@ func (f files) stoppedEntry(id string) string { return filepath.Join(f.stopped()
 func (f files) entry(id string) string  { return filepath.Join(f.entries(), id+".json") }
 func (f files) result(id string) string { return filepath.Join(f.entries(), id+".result.json") }
 
+// The answers given at the terminal to companions' questions, one file each, and
+// beside one what became of it when it does not count.
+func (f files) terminalAnswers() string { return f.name(".answers") }
+
+func (f files) terminalAnswer(id string) string {
+	return filepath.Join(f.terminalAnswers(), id+".json")
+}
+
+func (f files) outcome(id string) string {
+	return filepath.Join(f.terminalAnswers(), id+".outcome.json")
+}
+
 // lock holds the circle's one carrier on this machine; the OS drops it with the
 // process.
 func (f files) lock() (release func(), err error) {
@@ -309,6 +321,49 @@ func (f files) drop(id string) error {
 		}
 	}
 	return nil
+}
+
+// readTerminalAnswers reads the answers given at the terminal and the outcomes
+// beside them, both by the answer's id. unusable are the answers that are not
+// whole or do not say what they answer.
+func (f files) readTerminalAnswers() (lying map[string]*given, outcomes map[string]*outcome, unusable []string, err error) {
+	listed, err := os.ReadDir(f.terminalAnswers())
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, nil, err
+	}
+	lying, outcomes = map[string]*given{}, map[string]*outcome{}
+	for _, e := range listed {
+		name, ok := strings.CutSuffix(e.Name(), ".json")
+		id, isOutcome := strings.CutSuffix(name, ".outcome")
+		if !ok || !entryID.MatchString(id) {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(f.terminalAnswers(), e.Name()))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // taken back since the folder was listed
+		}
+		if isOutcome {
+			o := &outcome{}
+			if err == nil && json.Unmarshal(data, o) == nil && o.Outcome != "" {
+				outcomes[id] = o
+			}
+			continue
+		}
+		g := &given{id: id}
+		if err != nil || json.Unmarshal(data, g) != nil || g.ClientAnswerID != id || g.QuestionKey == "" || g.Kind == "" {
+			unusable = append(unusable, id)
+			continue
+		}
+		lying[id] = g
+	}
+	return lying, outcomes, unusable, nil
+}
+
+func (f files) dropTerminalAnswer(id string) error {
+	if err := os.Remove(f.terminalAnswer(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return syncDir(f.terminalAnswers())
 }
 
 func exists(path string) bool {
