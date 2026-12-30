@@ -109,14 +109,23 @@ func startChild(argv, env []string, dir string, bound bool, out io.Writer, grace
 
 // end asks the group to end, makes it end after grace, and waits.
 func (c *child) end(grace time.Duration) {
-	signalGroup(c.PID, unix.SIGTERM)
+	c.signal(unix.SIGTERM)
 	select {
 	case <-c.done:
 		return
 	case <-time.After(grace):
 	}
-	signalGroup(c.PID, unix.SIGKILL)
+	c.signal(unix.SIGKILL)
 	<-c.done
+}
+
+// signal leaves a group alone that is gone: its number may be another one's.
+func (c *child) signal(sig syscall.Signal) {
+	select {
+	case <-c.done:
+	default:
+		signalGroup(c.PID, sig)
+	}
 }
 
 // endLeftovers ends children a killed service left. Only the ones that are

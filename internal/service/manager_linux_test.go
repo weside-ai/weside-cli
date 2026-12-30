@@ -27,7 +27,7 @@ func TestLingeringRefused(t *testing.T) {
 	if b := w.Service.manager.begins(); b.When != BeginsSignedIn || b.Step != step || !strings.Contains(b.Text, "only while you are signed in") {
 		t.Errorf("begins() = %+v", b)
 	}
-	must(t, w.save(&registration{SchemaVersion: schemaVersion, Program: w.program, Crews: []Crew{{Folder: w.folder, StateDir: w.state, Account: w.account}}}))
+	must(t, w.save(&registration{SchemaVersion: schemaVersion, Program: w.program, Crews: []Crew{{Folder: w.folder, StateDir: w.state, APIURL: "https://weside.test", Account: w.account}}}))
 	if st := w.Status(context.Background()); st.Begins.Step != step {
 		t.Errorf("status says %+v", st.Begins)
 	}

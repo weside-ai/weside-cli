@@ -80,6 +80,10 @@ func TestCrewServiceInstallNeedsAStoredLogin(t *testing.T) {
 	if _, err := runRootErr(t, args...); err == nil || !strings.Contains(err.Error(), "https://") {
 		t.Errorf("install for an unsafe address = %v", err)
 	}
+	viper.Set("api_url", "https://ada:pass-word@weside.test")
+	if out, err := runRootErr(t, args...); err == nil || !strings.Contains(err.Error(), "sign-in") || strings.Contains(err.Error()+out, "pass-word") {
+		t.Errorf("install for an address with a sign-in = %v, said %q", err, out)
+	}
 	if _, err := os.Stat(filepath.Join(home, ".weside", "crew", "service.json")); err == nil {
 		t.Error("something was registered")
 	}

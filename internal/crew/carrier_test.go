@@ -2210,3 +2210,27 @@ func TestLoginChangesWhileConnecting(t *testing.T) {
 		})
 	}
 }
+
+// A copied home whose machine got an id of its own: the document that came with
+// it still names the original's. The board stays the original's until the move.
+func TestACopyWithAnIDOfItsOwn(t *testing.T) {
+	inWorld(t, func(w *world) {
+		w.owner = ourID // the original's board
+		w.write(w.newDoc(session("a", "busy")))
+		w.must(WriteID(w.opts.IDFile, otherID))
+		w.start()
+		w.pass(5 * time.Minute)
+		if b := w.boardFile(); b.Reachable || b.Reason == nil || b.Reason.Code != ReasonOtherMachine || !strings.Contains(b.Reason.Text, "weside crew move 41") {
+			t.Fatalf("reachable %v, reason %+v", b.Reachable, b.Reason)
+		}
+		if len(w.items) != 0 {
+			t.Errorf("the original's board took %v", w.items)
+		}
+		w.with(func() { w.owner, w.movedAt = otherID, "2000-01-01T04:00:00Z" }) // weside crew move
+		w.must(WriteID(w.opts.IDFile, otherID))
+		w.pass(20 * time.Second)
+		if b := w.boardFile(); !b.Reachable || b.Reason != nil || len(w.items) == 0 {
+			t.Errorf("after the move: reachable %v, reason %+v, %d lines", b.Reachable, b.Reason, len(w.items))
+		}
+	})
+}

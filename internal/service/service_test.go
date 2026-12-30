@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -142,6 +143,14 @@ func (w *world) serve() (stop func()) {
 	return stop
 }
 
+// runBriefly is for a service that has to refuse at once. One that runs all the
+// same is ended after a while and says no reason, so its test fails, not hangs.
+func (w *world) runBriefly() (why string, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return w.Run(ctx, nil)
+}
+
 func (w *world) eventually(what string, ok func() bool) {
 	w.t.Helper()
 	if !waitFor(10*time.Second, ok) {
@@ -265,7 +274,7 @@ func TestInstallKeepsAStop(t *testing.T) {
 		t.Errorf("stopped %v, command %v, said %q", r.Stopped, r.Crews[0].Command, out.String())
 	}
 	must(t, w.Start(context.Background(), true))
-	if why, err := w.Run(context.Background(), nil); err != nil || !strings.Contains(why, "stopped by you") || w.manager.starts != before {
+	if why, err := w.runBriefly(); err != nil || !strings.Contains(why, "stopped by you") || w.manager.starts != before {
 		t.Errorf("at boot: %q, %v, %d starts", why, err, w.manager.starts-before)
 	}
 	_ = w.Start(context.Background(), false)
@@ -348,7 +357,7 @@ func TestARegistrationOthersMayWrite(t *testing.T) {
 	w.install(w.collector("sleep 60")...)
 	for path, modes := range map[string][2]os.FileMode{w.registrationFile(): {0o622, 0o600}, w.Dir: {0o770, 0o700}} {
 		must(t, os.Chmod(path, modes[0]))
-		if _, err := w.Run(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "others may write") {
+		if _, err := w.runBriefly(); err == nil || !strings.Contains(err.Error(), "others may write") {
 			t.Errorf("%s: Run() = %v", path, err)
 		}
 		if st := w.Status(context.Background()); st.OK || len(st.Faults) != 1 || !strings.Contains(st.Faults[0].Text, "uninstall") {
@@ -367,7 +376,7 @@ func TestACopiedHome(t *testing.T) {
 	w := newWorld(t)
 	w.install(w.collector(w.writing())...)
 	w.id = "machine-two"
-	if why, err := w.Run(context.Background(), nil); err != nil || why != textCopied {
+	if why, err := w.runBriefly(); err != nil || why != textCopied {
 		t.Errorf("Run() = %q, %v", why, err)
 	}
 	if err := w.Start(context.Background(), false); err == nil || err.Error() != textCopied {
@@ -563,7 +572,7 @@ func TestOnlyOneServiceRuns(t *testing.T) {
 	w.install(w.collector(w.writing())...)
 	w.serve()
 	w.eventually("it runs", func() bool { return w.runs(0) })
-	if _, err := w.Run(context.Background(), nil); !errors.Is(err, errRuns) {
+	if _, err := w.runBriefly(); !errors.Is(err, errRuns) {
 		t.Errorf("a second Run() = %v", err)
 	}
 	if w.linesOf("collector.runs") != 1 {
@@ -802,4 +811,163 @@ func TestTheLastWordsOfAChild(t *testing.T) {
 	if data, _ := w.Log(); !bytes.Contains(data, []byte("collector: no config\n")) {
 		t.Errorf("the log holds %s", data)
 	}
+}
+
+// A TERM that comes while the children end for a new version ends the service:
+// the new program would know nothing of it.
+func TestAnEndDuringTheChangeOfVersion(t *testing.T) {
+	t.Parallel()
+	for _, ended := range []bool{false, true} {
+		w := newWorld(t)
+		became := 0
+		w.become = func(string, []string, []string) error { became++; return errors.New("no room") }
+		w.install(w.collector("trap 'echo x > $HOME/asked; sleep 0.5; exit 0' TERM; while :; do sleep 0.05; done")...)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		done := make(chan error, 1)
+		go func() { _, err := w.Run(ctx, nil); done <- err }()
+		w.eventually("the collector runs", func() bool { return w.runs(0) && w.linesOf("collector.runs") == 1 })
+		time.Sleep(100 * time.Millisecond) // its trap is set
+		w.script(w.program, strings.Replace(fakeCLI, "1.0.0", "2.0.0", 1))
+		w.eventually("the collector is asked to end", func() bool { return w.linesOf("asked") == 1 })
+		if ended {
+			cancel()
+		}
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("it does not end")
+		}
+		log, _ := w.Log()
+		if ended && (became != 0 || err != nil) {
+			t.Errorf("asked to end, it became the new program %d times: %v", became, err)
+		}
+		if !ended && (became != 1 || err == nil || !bytes.Contains(log, []byte("service: going on with the new version: no room\n"))) {
+			t.Errorf("became %d times, %v, the log holds %s", became, err, log)
+		}
+	}
+}
+
+// A child that has ended is asked nothing: its number may be another one's.
+func TestAnEndedChildIsLeftAlone(t *testing.T) {
+	cmd := exec.Command("sleep", "60")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	must(t, cmd.Start())
+	gone := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(gone) }()
+	c := &child{process{PID: cmd.Process.Pid}, make(chan struct{})}
+	close(c.done)
+	c.end(time.Second)
+	select {
+	case <-gone:
+		t.Error("another program was ended")
+	case <-time.After(200 * time.Millisecond):
+		_ = cmd.Process.Kill()
+		<-gone
+	}
+}
+
+// Two machines must not send under one id. Where a new one is common without a
+// copy, as in a rebuilt container, the machine keeps its own.
+func TestACopiedHomeGetsAnIDOfItsOwn(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		bound, copied bool
+		next, aside   bool
+	}{
+		{"copied", true, true, true, true},
+		{"copied, no move was begun", true, true, false, true},
+		{"the same machine", true, false, true, false},
+		{"no manager", false, true, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newWorld(t)
+			w.manager.isBound = tt.bound
+			w.install("sh")
+			id := filepath.Join(w.Dir, "document_id")
+			must(t, os.WriteFile(id, []byte("the-original\n"), 0o600))
+			held := map[string]string{id: "the-original\n"}
+			if tt.next {
+				held[id+".next"] = "the-original-next\n"
+				must(t, os.WriteFile(id+".next", []byte(held[id+".next"]), 0o600))
+			}
+			if tt.copied {
+				w.id = "machine-two"
+			}
+			var out bytes.Buffer
+			if err := w.Install(context.Background(), w.options("sh"), &out); !errors.Is(err, ErrNotStarted) {
+				t.Fatal(err)
+			}
+			for path, text := range held {
+				if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) != tt.aside {
+					t.Errorf("%s: %v", path, err)
+				}
+				if data, _ := os.ReadFile(path + ".copied"); (string(data) == text) != tt.aside {
+					t.Errorf("%s.copied holds %q", path, data)
+				}
+			}
+			if got := strings.Contains(out.String(), "weside crew move <circle-id>"); got != tt.aside {
+				t.Errorf("it said %s", out.String())
+			}
+			must(t, os.WriteFile(id, []byte("its-own-now\n"), 0o600))
+			w.install("sh") // once is enough
+			if data, _ := os.ReadFile(id); string(data) != "its-own-now\n" {
+				t.Errorf("the new id was laid aside: %q", data)
+			}
+		})
+	}
+}
+
+// Without an account the carrier would send for whoever is signed in, without an
+// address to the CLI's own.
+func TestARegistrationWithoutAnAccount(t *testing.T) {
+	for _, field := range []string{"account", "api_url"} {
+		w := newWorld(t)
+		w.install(w.collector("sleep 60")...)
+		data, err := os.ReadFile(w.registrationFile())
+		must(t, err)
+		value := map[string]string{"account": "account-one", "api_url": "https://weside.test"}[field]
+		must(t, crew.ReplaceFile(w.registrationFile(), bytes.Replace(data, []byte(`"`+value+`"`), []byte(`""`), 1), true))
+		if _, err := w.runBriefly(); err == nil || !strings.Contains(err.Error(), "weside crew service uninstall, then install it again") {
+			t.Errorf("%s: Run() = %v", field, err)
+		}
+		if w.linesOf("collector.runs") != 0 {
+			t.Errorf("%s: something was started", field)
+		}
+		_, err = w.Uninstall() // what it advises
+		must(t, err)
+		w.install("sh")
+	}
+}
+
+// The address stands in the registration, the status and the carrier's arguments.
+func TestAnAddressWithASignIn(t *testing.T) {
+	for _, address := range []string{"https://ada:pass-word@weside.test", "https://ada:12/pass-word@weside.test"} {
+		w := newWorld(t)
+		o := w.options("sh")
+		o.APIURL = address
+		var out bytes.Buffer
+		err := w.Install(context.Background(), o, &out)
+		if err == nil || !strings.Contains(err.Error(), "sign-in") || strings.Contains(err.Error()+out.String(), "pass-word") {
+			t.Errorf("Install() = %v, said %q", err, out.String())
+		}
+		if _, err := os.Stat(w.registrationFile()); err == nil {
+			t.Error("it was registered")
+		}
+	}
+}
+
+// A system that would refuse a copied home has to know its own id first.
+func TestInstallNeedsTheMachinesID(t *testing.T) {
+	w := newWorld(t)
+	w.id = ""
+	if err := w.Install(context.Background(), w.options("sh"), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "id of this machine") {
+		t.Errorf("Install() = %v", err)
+	}
+	if _, err := os.Stat(w.registrationFile()); err == nil {
+		t.Error("it was registered")
+	}
+	w.manager.isBound = false
+	w.install("sh")
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,6 +34,7 @@ type Service struct {
 	timing    timing
 	manager   manager // nil: the machine's own
 	self      process
+	become    func(program string, args, env []string) error // syscall.Exec
 }
 
 // New returns the service whose files are in ~/.weside/crew.
@@ -40,7 +42,7 @@ func New(home, version string, signedIn func(apiURL string) (string, error)) *Se
 	return &Service{
 		Home: home, Dir: filepath.Join(home, ".weside", "crew"), Version: version, SignedIn: signedIn,
 		system: runSystem, machine: machineID, lingerDir: "/var/lib/systemd/linger", timing: usual,
-		self: processOf(os.Getpid()),
+		self: processOf(os.Getpid()), become: syscall.Exec,
 	}
 }
 
@@ -152,12 +154,21 @@ func (s *Service) Install(ctx context.Context, o *InstallOptions, out io.Writer)
 	if m == nil {
 		m = s.detect()
 	}
+	if m.bound() && s.machine() == "" {
+		return errors.New("the system does not tell the id of this machine, so a copy of this home directory could not be told from it; nothing was installed")
+	}
 	r := &registration{
 		SchemaVersion: schemaVersion, Machine: s.machine(), Manager: m.name(), Program: program,
 		Stopped: before != nil && before.Stopped, Crews: []Crew{*one},
 	}
 	for _, note := range notes {
 		say("%s", note)
+	}
+	if before != nil && s.copied(before, s.managerNamed(before.Manager)) {
+		if err := s.layIDAside(); err != nil {
+			return fmt.Errorf("laying the other machine's id aside: %w", err)
+		}
+		say("This home directory was copied from another machine, so this one gets an id of its own. It sends nothing until you give it the board: weside crew move <circle-id>")
 	}
 	// The registration first: a unit without one starts nothing.
 	if err := s.save(r); err != nil {
@@ -205,6 +216,9 @@ func (s *Service) crewOf(o *InstallOptions) (one *Crew, notes []string, err erro
 	}
 	if command, err = filepath.Abs(command); err != nil {
 		return nil, nil, err
+	}
+	if strings.Contains(o.APIURL, "@") { // it would stand in files and arguments; not repeated here either
+		return nil, nil, errors.New("the API URL holds a sign-in; give it without the part before the @")
 	}
 	account, err := s.SignedIn(o.APIURL)
 	if err != nil {
@@ -403,6 +417,19 @@ func (s *Service) copied(r *registration, m manager) bool {
 	return m.bound() && s.otherMachine(r)
 }
 
+// layIDAside makes room for an id of this machine's own, which the collector
+// makes where none is. weside takes a board from one id only, so this machine is
+// then refused until the person moves the board. Only for a copied home, and
+// before the registration names this machine: after that nothing tells any more.
+func (s *Service) layIDAside() error {
+	for _, name := range []string{"document_id", "document_id.next"} {
+		if err := os.Rename(s.file(name), s.file(name+".copied")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Service) otherMachine(r *registration) bool {
 	now := s.machine()
 	return r.Machine != "" && now != "" && r.Machine != now
@@ -448,7 +475,13 @@ func (s *Service) Run(ctx context.Context, echo io.Writer) (why string, err erro
 	if !newSupervisor(s, r, watch, log).run(ctx) {
 		return "", nil
 	}
+	if ctx.Err() != nil { // it came while the children ended; the new program would not know
+		log.line("service", "ending")
+		return "", nil
+	}
 	log.close()
-	err = syscall.Exec(r.Program, []string{r.Program, "crew", "service", "run"}, os.Environ())
-	return "", fmt.Errorf("going on with the new version: %w", err)
+	err = s.become(r.Program, []string{r.Program, "crew", "service", "run"}, os.Environ())
+	err = fmt.Errorf("going on with the new version: %w", err)
+	log.line("service", err.Error())
+	return "", err
 }

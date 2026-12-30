@@ -73,13 +73,19 @@ func (s *Service) load() (*registration, error) {
 		return nil, fmt.Errorf("reading the service's registration: %w", err)
 	}
 	r := &registration{}
-	if err := json.Unmarshal(data, r); err != nil || r.Program == "" || len(r.Crews) == 0 {
+	if err := json.Unmarshal(data, r); err != nil || r.Program == "" || !complete(r.Crews) {
 		return nil, fmt.Errorf("%s cannot be read; run: weside crew service uninstall, then install it again", path)
 	}
 	if r.SchemaVersion != schemaVersion {
 		return nil, fmt.Errorf("%s has version %d, this CLI knows %d; update the CLI, or run: weside crew service uninstall, then install it again", path, r.SchemaVersion, schemaVersion)
 	}
 	return r, nil
+}
+
+// complete reports whether each crew names its account and its address: without
+// them a carrier would send for whoever is signed in, and to the CLI's own address.
+func complete(crews []Crew) bool {
+	return len(crews) > 0 && !slices.ContainsFunc(crews, func(c Crew) bool { return c.Account == "" || c.APIURL == "" })
 }
 
 func (s *Service) save(r *registration) error {
