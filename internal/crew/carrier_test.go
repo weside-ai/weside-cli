@@ -2170,3 +2170,43 @@ func TestAnotherAccountDuringARenewal(t *testing.T) {
 		}
 	})
 }
+
+// The login changes while Connect gets the token of a request: that request is
+// not made, neither with the former login's token nor with the new one's.
+func TestLoginChangesWhileConnecting(t *testing.T) {
+	for name, change := range map[string]func(w *world, client *api.Client){
+		"signed out": func(w *world, _ *api.Client) { w.logout() },
+		"another account": func(w *world, _ *api.Client) {
+			w.with(func() { w.account = "account-two" })
+			w.login()
+		},
+		"only the token is another one's": func(w *world, client *api.Client) {
+			w.with(func() {
+				w.account = "account-two"
+				client.Token = w.issue()
+				w.account = "account-one"
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inWorld(t, func(w *world) {
+				w.opts.Account = "account-one"
+				w.write(w.newDoc(session("a", "busy")))
+				connect, change1 := w.opts.Connect, change
+				w.opts.Connect = func() (*api.Client, error) {
+					client, err := connect()
+					if err == nil && change1 != nil {
+						change1(w, client)
+						change1 = nil
+					}
+					return client, err
+				}
+				before := w.requested()
+				w.start() // its first look makes the first request
+				if n := w.requested() - before; n != 0 {
+					t.Errorf("%d requests", n)
+				}
+			})
+		})
+	}
+}
