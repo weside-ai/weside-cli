@@ -115,10 +115,10 @@ jobs:
           # The tool list MUST stay inside the inner double quotes. Unquoted, every
           # `Bash(gh pr …)` permission splits on its spaces and the reviewer cannot
           # post (WA-1853) — PRs #68–#72 got a green check and no review comment.
-          # Opus 5.5 at medium effort since 2026-09-27, same as every weside repo: an
-          # offline bench over ten weside-core PRs found more of the real issues than
-          # Sonnet and raised no false BLOCKING (weside-core .weside/optimization/).
-          claude_args: '--model claude-opus-5-5 --effort medium --allowedTools "Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Read,Glob,Grep"'
+          # The newest Opus at medium effort, same as every weside repo: an offline bench
+          # (Opus 5.5, 2026-09-27) over ten weside-core PRs found more of the real issues
+          # than Sonnet and raised no false BLOCKING (weside-core .weside/optimization/).
+          claude_args: '--model claude-opus-5-6 --effort medium --allowedTools "Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Read,Glob,Grep"'
 
       - name: Check for blocking issues
         if: env.IS_DOCS_ONLY != 'true'
