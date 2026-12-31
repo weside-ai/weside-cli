@@ -101,6 +101,12 @@ type given struct {
 	AnsweredAt     string          `json:"answered_at"`
 }
 
+// namesQuestion refuses a key that would lead the route's path elsewhere: escaping
+// leaves dots as they are.
+func (g *given) namesQuestion() bool {
+	return g.QuestionKey != "" && g.QuestionKey != "." && g.QuestionKey != ".."
+}
+
 func (g *given) answeredAt() time.Time {
 	at, _ := time.Parse(time.RFC3339, g.AnsweredAt)
 	return at

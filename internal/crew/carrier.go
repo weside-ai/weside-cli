@@ -61,14 +61,15 @@
 //     signed_out, second_factor, no_circle or not_taken. First the board file is
 //     brought up to date, then the outcome is written, then the answer is deleted.
 //     An answer that has an outcome is never sent, also after a crash between the
-//     two and when the outcome cannot be read.
+//     two and when the outcome cannot be read. In the latter case it holds no later
+//     answer to its question up, which then goes before it.
 //   - not_taken is any other 4xx that is weside's own, told by its problem type.
 //     Without weside's type (a proxy), and for 408, 425, 429, 5xx and a second factor
 //     that could not be read, the same answer goes again after growing pauses.
 //   - signed_out is a login that is not there, on this machine or for the sign-in
 //     server. A 401 with a login that can be renewed ends nothing. A login that
 //     cannot be read, and one of another account, keep the answer.
-//   - A file that is not whole, or names no question, no kind, no time with its
+//   - A file that is not whole, or names no question (nor do "." and ".."), no kind, no time with its
 //     zone or another id than its own, stays and is not sent.
 //   - The carrier also removes the outcomes: superseded and withdrawn after a day,
 //     changed and refused too, but not while the question is open, and at once when
@@ -1132,6 +1133,7 @@ func (c *carrier) refuse(b *batch, answer *api.Error, now time.Time) {
 const (
 	outcomeStands = 24 * time.Hour // of one that nothing else ends
 	questionPages = 20
+	settleTime    = 30 * time.Second // for all requests of one look, as long as one alone may take
 )
 
 // verdict is what became of an answer: an outcome, or stored for outcome "".
@@ -1152,8 +1154,8 @@ func refusedFor(reason string) *verdict {
 	return &verdict{outcome: outcome{Outcome: outcomeRefused, Reason: &reason}}
 }
 
-// deliver brings at most one of the answers that lie there to its end: its
-// requests must not hold the stream up for long. It ends nothing but itself: a
+// deliver brings at most one of the answers that lie there to its end, within
+// settleTime: its requests must not hold the stream up for long. It ends nothing but itself: a
 // failure here leaves the batches and the stream alone.
 func (c *carrier) deliver(ctx context.Context) {
 	lying, outcomes, unusable, err := c.files.readTerminalAnswers()
@@ -1207,7 +1209,9 @@ func (c *carrier) deliver(ctx context.Context) {
 		if v == nil && gone {
 			v = refusedFor("signed_out")
 		}
-		err := c.settle(ctx, g, v)
+		limited, cancel := context.WithTimeout(ctx, settleTime)
+		err := c.settle(limited, g, v)
+		cancel()
 		if ctx.Err() != nil {
 			return
 		}
@@ -1240,7 +1244,8 @@ func (c *carrier) deliver(ctx context.Context) {
 
 // settle brings one answer to its end, v is nil when weside was not asked yet. An
 // error means to try again. What weside said once is not asked again, but for a
-// refusal of the login: until the terminal is told, a new one may come.
+// refusal of the login: until the terminal is told, a new one may come. When ctx's
+// time is over, only who answered instead stays unsaid; the rest is tried again.
 func (c *carrier) settle(ctx context.Context, g *given, v *verdict) error {
 	if v == nil {
 		var err error
@@ -1253,7 +1258,7 @@ func (c *carrier) settle(ctx context.Context, g *given, v *verdict) error {
 	}
 	if v.Outcome == outcomeSuperseded && !v.asked {
 		from, err := c.whoseCounts(ctx, g, v.overtaker)
-		if err != nil && c.lasting(err) == "" {
+		if err != nil && c.lasting(err) == "" && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return err
 		}
 		v.AnsweredFrom, v.asked = from, true
@@ -1391,7 +1396,8 @@ func (c *carrier) whoseCounts(ctx context.Context, g *given, overtaker string) (
 
 // refreshBoard writes the board's state of now into the board file. Our place in
 // the log stays where it is: the rows behind it are applied once more by follow,
-// which also has to see a move in them.
+// which also has to see a move in them. So the board's head is not adopted here:
+// c.movedAt stays the old one until follow or sync stops the entries of before.
 func (c *carrier) refreshBoard(ctx context.Context) error {
 	var state map[string]any
 	if err := c.request(func(client *api.Client) error { return client.Get(ctx, c.path("/state"), &state) }); err != nil {
@@ -1411,7 +1417,8 @@ func (c *carrier) refreshBoard(ctx context.Context) error {
 
 // tidy removes the outcomes that are over. One the person cannot have seen yet
 // stands: an answer given before it was written does not end it, nor does a
-// question that is closed already.
+// question that is closed already. An at that cannot be read counts as long ago;
+// only the carrier writes it.
 func (c *carrier) tidy(lying map[string]*given, outcomes map[string]*outcome) {
 	for id, o := range outcomes {
 		if o == nil {

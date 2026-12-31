@@ -351,7 +351,7 @@ func (f files) readTerminalAnswers() (lying map[string]*given, outcomes map[stri
 			continue
 		}
 		g := &given{id: id}
-		if err != nil || json.Unmarshal(data, g) != nil || g.ClientAnswerID != id || g.QuestionKey == "" || g.Kind == "" || g.answeredAt().IsZero() {
+		if err != nil || json.Unmarshal(data, g) != nil || g.ClientAnswerID != id || !g.namesQuestion() || g.Kind == "" || g.answeredAt().IsZero() {
 			unusable = append(unusable, id)
 			continue
 		}

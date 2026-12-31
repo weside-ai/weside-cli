@@ -2778,6 +2778,8 @@ func TestTerminalAnswerFilesThatAreNotSent(t *testing.T) {
 			"empty":            "",
 			"another's id":     whole(func(a map[string]any) { a["client_answer_id"] = entryB }),
 			"no question":      whole(func(a map[string]any) { delete(a, "question_key") }),
+			"a dot":            whole(func(a map[string]any) { a["question_key"] = "." }),
+			"two dots":         whole(func(a map[string]any) { a["question_key"] = ".." }),
 			"no kind":          whole(func(a map[string]any) { delete(a, "kind") }),
 			"no zone":          whole(func(a map[string]any) { a["answered_at"] = "2000-01-01T10:00:00" }),
 			"a list of things": "[]",
@@ -2980,6 +2982,116 @@ func TestOutcomeOfAClosedQuestionStandsForADay(t *testing.T) {
 		w.pass(time.Hour)
 		if w.outcomeOf(entryA)["reason"] != "signed_out" {
 			t.Errorf("outcome %v", w.outcomeOf(entryA))
+		}
+	})
+}
+
+// A slow server holds the stream up for one time limit, not for one a request.
+// What is left out is who answered instead, never the outcome.
+func TestSlowServerHoldsTheStreamUpOnlyOnce(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.with(func() {
+			w.give(theKey, "app", map[string]any{"kind": "deny", "client_answer_id": "x"})
+			w.slow = func(r *http.Request) time.Duration {
+				if strings.Contains(r.URL.Path, "/questions") {
+					return 10 * time.Second
+				}
+				return 0
+			}
+			w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+				if strings.HasSuffix(r.URL.Path, "/questions") {
+					return reply(200, map[string]any{"questions": []any{}, "closed_before": "older"})
+				}
+				return nil
+			}
+		})
+		w.lay(terminalAnswer(entryA))
+		w.pass(2 * time.Second)
+		w.with(func() { w.entries = append(w.entries, entry(entryB)) })
+		w.pass(settleTime + 3*time.Second)
+		if !exists(w.files.entry(entryB)) {
+			t.Error("the stream is not read")
+		}
+		out := w.outcomeOf(entryA)
+		if from, there := out["answered_from"]; out["outcome"] != "superseded" || from != nil || !there || w.waits(entryA) {
+			t.Errorf("outcome %v, waits %v", out, w.waits(entryA))
+		}
+		if _, state := w.boardAsk(); state != "answered" || w.posts() != 1 || len(w.given) != 2 {
+			t.Errorf("board says %q; %d posts, %d stored", state, w.posts(), len(w.given))
+		}
+	})
+}
+
+// The time is over after weside stored the answer and before the board is read:
+// it is not sent again and not called refused.
+func TestTimeOverAfterTheAnswerIsStored(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.with(func() {
+			w.slow = func(r *http.Request) time.Duration {
+				if strings.HasSuffix(r.URL.Path, "/answers") || strings.HasSuffix(r.URL.Path, "/state") {
+					return 20 * time.Second
+				}
+				return 0
+			}
+		})
+		w.lay(terminalAnswer(entryA))
+		w.pass(35 * time.Second)
+		if len(w.given) != 1 || !w.waits(entryA) {
+			t.Fatalf("stored %d, waits %v before the board was read", len(w.given), w.waits(entryA))
+		}
+		w.pass(time.Minute)
+		if w.posts() != 1 || len(w.given) != 1 || w.waits(entryA) || w.outcomeOf(entryA) != nil {
+			t.Errorf("%d posts, stored %d, waits %v, outcome %v", w.posts(), len(w.given), w.waits(entryA), w.outcomeOf(entryA))
+		}
+	})
+}
+
+// The board moved away and back. An answer's look at it already shows the move in
+// the board file; the entry of before is stopped all the same.
+func TestBoardReadForAnAnswerHidesNoMove(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		const movedAt = "2000-01-02T00:00:00Z"
+		w.with(func() { w.entries = append(w.entries, entry(entryA)) })
+		w.pass(16 * time.Second)
+		w.with(func() { w.entries, w.movedAt = nil, movedAt })
+		w.lay(terminalAnswer(entryB))
+		w.pass(2 * time.Second)
+		head, _ := w.boardFile().State["board"].(map[string]any)
+		if head["moved_at"] != movedAt || !exists(w.files.entry(entryA)) {
+			t.Fatalf("moved_at %v, entry there %v: this shows nothing", head["moved_at"], exists(w.files.entry(entryA)))
+		}
+		w.pass(16 * time.Second) // a heartbeat
+		if exists(w.files.entry(entryA)) || !exists(w.files.stoppedEntry(entryA)) {
+			t.Error("the entry of before the move can still be applied")
+		}
+	})
+}
+
+// 429 is said to all: no answer goes before its time is over.
+func TestRetryAfterHoldsEveryTerminalAnswer(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.with(func() {
+			w.ask("weside:8", "and this?", seenAt)
+			w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+				if !strings.HasSuffix(r.URL.Path, "/answers") {
+					return nil
+				}
+				w.intercept = nil
+				resp := problem(429, "rate-limit-exceeded", nil)
+				resp.Header.Set("Retry-After", "120")
+				return resp
+			}
+		})
+		second := terminalAnswer(entryB)
+		second["question_key"] = "weside:8"
+		w.lay(terminalAnswer(entryA))
+		w.pass(2 * time.Second)
+		w.lay(second)
+		w.pass(115 * time.Second)
+		early := w.posts()
+		w.pass(10 * time.Second)
+		if early != 1 || len(w.given) != 2 {
+			t.Errorf("%d posts within Retry-After, %d stored after it", early, len(w.given))
 		}
 	})
 }
