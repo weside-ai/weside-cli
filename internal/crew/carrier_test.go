@@ -1,11 +1,13 @@
 package crew
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -2231,6 +2233,945 @@ func TestACopyWithAnIDOfItsOwn(t *testing.T) {
 		w.pass(20 * time.Second)
 		if b := w.boardFile(); !b.Reachable || b.Reason != nil || len(w.items) == 0 {
 			t.Errorf("after the move: reachable %v, reason %+v, %d lines", b.Reachable, b.Reason, len(w.items))
+		}
+	})
+}
+
+// --- answers given at the terminal -----------------------------------------------
+
+const (
+	theKey   = "weside:7"
+	seenAt   = "2000-01-01T08:00:00.123456Z"
+	laterAt  = "2000-01-01T09:00:00Z"
+	herWords = "HER-WORDS"
+)
+
+// terminalAnswer is a file of the terminal: an accept of the question as it stood
+// at seenAt.
+func terminalAnswer(id string) map[string]any {
+	return map[string]any{
+		"client_answer_id": id, "question_key": theKey, "question_id": "W7", "companion_name": "Ada",
+		"kind": "accept", "text": herWords, "question_written_at": seenAt, "seen_answer": "none",
+		"answered_at": stamp(time.Now()),
+	}
+}
+
+func (w *world) lay(answer map[string]any) {
+	w.t.Helper()
+	w.must(ReplaceFile(w.files.terminalAnswer(str(answer["client_answer_id"])), []byte(mustJSON(answer)), false))
+}
+
+// outcomeOf reads what lies beside an answer, nil for nothing.
+func (w *world) outcomeOf(id string) map[string]any {
+	w.t.Helper()
+	data, err := os.ReadFile(w.files.outcome(id))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	w.must(err)
+	var out map[string]any
+	w.must(json.Unmarshal(data, &out))
+	return out
+}
+
+func (w *world) waits(id string) bool { return exists(w.files.terminalAnswer(id)) }
+
+// posts are the requests to the answer route.
+func (w *world) posts() int {
+	n := 0
+	w.with(func() {
+		for _, r := range w.requests {
+			if strings.HasPrefix(r, "POST ") && strings.HasSuffix(r, "/answers") {
+				n++
+			}
+		}
+	})
+	return n
+}
+
+// boardAsk is the question as the terminal shows it.
+func (w *world) boardAsk() (ask, state string) {
+	for _, it := range objects(w.boardFile().State["items"]) {
+		if it["key"] == theKey {
+			return str(it["text"].(map[string]any)["ask"]), str(it["facts"].(map[string]any)["state"])
+		}
+	}
+	return "", ""
+}
+
+// atTheQuestion is a running carrier with an open question of a companion.
+func atTheQuestion(t *testing.T, test func(w *world)) {
+	t.Helper()
+	inWorld(t, func(w *world) {
+		w.opts.Account = "account-one"
+		w.ask(theKey, "ship it?", seenAt)
+		w.write(w.newDoc(session("a", "busy")))
+		w.start()
+		w.pass(20 * time.Second)
+		test(w)
+		for _, line := range w.logged {
+			if strings.Contains(line, herWords) || strings.Contains(line, "ship it") || strings.Contains(line, "Ada") {
+				t.Errorf("the log holds what was said: %s", line)
+			}
+		}
+	})
+}
+
+// offline runs change while weside cannot be reached.
+func (w *world) offline(change func()) {
+	w.with(func() { w.netErr = errDial })
+	w.pass(5 * time.Second)
+	change()
+	w.pass(5 * time.Second)
+	w.with(func() { w.netErr = nil })
+}
+
+func TestTerminalAnswerReachesWesideOnce(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		var sent map[string]any
+		w.with(func() {
+			w.intercept = func(r *http.Request, body map[string]any) *http.Response {
+				if strings.HasSuffix(r.URL.Path, "/answers") {
+					sent = body
+				}
+				return nil
+			}
+		})
+		answer := terminalAnswer(entryA)
+		answer["a_field_of_tomorrow"] = "x"
+		w.lay(answer)
+		w.pass(2 * time.Second)
+
+		want := map[string]any{
+			"kind": "accept", "text": herWords, "client_answer_id": entryA,
+			"question_written_at": seenAt, "seen_answer": "none",
+		}
+		if mustJSON(sent) != mustJSON(want) {
+			t.Errorf("sent %v, want %v", sent, want)
+		}
+		if _, state := w.boardAsk(); state != "answered" || w.waits(entryA) || w.outcomeOf(entryA) != nil {
+			t.Errorf("board says %q, answer waits %v, outcome %v", state, w.waits(entryA), w.outcomeOf(entryA))
+		}
+		w.pass(10 * time.Minute)
+		if w.posts() != 1 || len(w.given) != 1 {
+			t.Errorf("%d posts, %d answers stored", w.posts(), len(w.given))
+		}
+	})
+}
+
+func TestTerminalAnswerOutlivesAnOutageAndARestart(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.offline(func() {
+			w.lay(terminalAnswer(entryA))
+			w.pass(time.Hour)
+			if !w.waits(entryA) || w.outcomeOf(entryA) != nil {
+				t.Fatal("an outage ended the answer")
+			}
+			w.stop()
+			w.start()
+		})
+		w.pass(maxPause)
+		if len(w.given) != 1 || w.given[0]["client_answer_id"] != entryA || w.waits(entryA) {
+			t.Errorf("stored %v, still waits %v", w.given, w.waits(entryA))
+		}
+	})
+}
+
+// Whatever becomes of the question after weside stored the answer, the repeated
+// one gets what was stored.
+func TestTerminalAnswerWithALostReply(t *testing.T) {
+	for name, then := range map[string]func(w *weside){
+		"nothing else": func(*weside) {},
+		"changed":      func(w *weside) { w.ask(theKey, "ship both?", laterAt) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			atTheQuestion(t, func(w *world) {
+				lost := false
+				w.with(func() {
+					w.intercept = func(r *http.Request, body map[string]any) *http.Response {
+						if !lost && strings.HasSuffix(r.URL.Path, "/answers") {
+							lost = true
+							_ = w.answer(theKey, body)
+							then(w.weside)
+							return problem(502, "bad-gateway", nil)
+						}
+						return nil
+					}
+				})
+				w.lay(terminalAnswer(entryA))
+				w.pass(time.Minute)
+				if !lost || len(w.given) != 1 || w.waits(entryA) || w.outcomeOf(entryA) != nil {
+					t.Errorf("stored %d times, waits %v, outcome %v", len(w.given), w.waits(entryA), w.outcomeOf(entryA))
+				}
+			})
+		})
+	}
+}
+
+// A 200 that does not name the answer is not weside's word that it has it.
+func TestTerminalAnswerNeedsItsOwnReceipt(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		foreign := true
+		w.with(func() {
+			w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+				if foreign && strings.HasSuffix(r.URL.Path, "/answers") {
+					return reply(200, map[string]any{"ok": true})
+				}
+				return nil
+			}
+		})
+		w.lay(terminalAnswer(entryA))
+		w.pass(time.Minute)
+		if !w.waits(entryA) {
+			t.Fatal("the answer is gone and weside never had it")
+		}
+		w.with(func() { foreign = false })
+		w.pass(maxPause)
+		if len(w.given) != 1 || w.waits(entryA) {
+			t.Errorf("stored %d times, waits %v", len(w.given), w.waits(entryA))
+		}
+	})
+}
+
+// Between the click and the sending weside decided otherwise, or refuses for good.
+func TestTerminalAnswerThatDoesNotCount(t *testing.T) {
+	refuse := func(status int, slug string, extra map[string]any) func(w *world) {
+		return func(w *world) {
+			w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+				if strings.HasSuffix(r.URL.Path, "/answers") {
+					return problem(status, slug, extra)
+				}
+				return nil
+			}
+		}
+	}
+	for name, tc := range map[string]struct {
+		meanwhile             func(w *world)
+		outcome, reason, from any
+		ask, state            string // on the board file beside the outcome
+	}{
+		"changed": {
+			func(w *world) { w.ask(theKey, "ship both?", laterAt) },
+			"changed", nil, nil, "ship both?", "open",
+		},
+		"answered in the app": {
+			func(w *world) { w.give(theKey, "app", map[string]any{"kind": "deny", "client_answer_id": "x"}) },
+			"superseded", nil, "app", "ship it?", "answered",
+		},
+		"answered by a companion after a follow-up": {
+			func(w *world) {
+				w.give(theKey, "app", map[string]any{"kind": "followup", "client_answer_id": "x"})
+				w.give(theKey, "companion", map[string]any{"kind": "accept", "client_answer_id": "y"})
+			},
+			"superseded", nil, "companion", "ship it?", "answered",
+		},
+		"overtaken": {
+			func(w *world) {
+				living := w.give(theKey, "app", map[string]any{"kind": "update", "client_answer_id": "x"})
+				living["result"] = nil
+				refuse(409, "crew-answer-overtaken", map[string]any{"entry_id": living["entry_id"]})(w)
+			},
+			"superseded", nil, "app", "ship it?", "open",
+		},
+		"withdrawn": {
+			func(w *world) { w.end(theKey, "withdrawn") },
+			"withdrawn", nil, nil, "ship it?", "withdrawn",
+		},
+		"second factor": {refuse(403, "mfa-client-unsupported", nil), "refused", "second_factor", nil, "ship it?", "open"},
+		"no circle":     {refuse(404, "circle-not-found", nil), "refused", "no_circle", nil, "ship it?", "open"},
+		"content": {
+			refuse(422, "validation-error", map[string]any{"place": nil, "field": "text"}),
+			"refused", "not_taken", nil, "ship it?", "open",
+		},
+		"taken":    {refuse(409, "crew-answer-taken", map[string]any{"entry_id": entryB}), "refused", "not_taken", nil, "ship it?", "open"},
+		"no board": {refuse(409, "crew-no-board", nil), "refused", "not_taken", nil, "ship it?", "open"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			atTheQuestion(t, func(w *world) {
+				w.offline(func() {
+					w.lay(terminalAnswer(entryA))
+					w.with(func() { tc.meanwhile(w) })
+				})
+				stored := len(w.given)
+				for i := 0; i < 60 && !exists(w.files.outcome(entryA)); i++ {
+					w.pass(time.Second)
+				}
+				got := w.outcomeOf(entryA)
+				at, err := time.Parse(time.RFC3339, str(got["at"]))
+				if err != nil || time.Since(at) > 2*time.Second {
+					t.Errorf("at = %v", got["at"])
+				}
+				delete(got, "at")
+				want := map[string]any{
+					"outcome": tc.outcome, "reason": tc.reason, "answered_from": tc.from,
+					"question_key": theKey, "question_id": "W7", "companion_name": "Ada",
+				}
+				if mustJSON(got) != mustJSON(want) {
+					t.Errorf("outcome %v, want %v", got, want)
+				}
+				if ask, state := w.boardAsk(); ask != tc.ask || state != tc.state {
+					t.Errorf("the board file says %q, %q", ask, state)
+				}
+				if w.waits(entryA) {
+					t.Error("the answer still lies there")
+				}
+				posts := w.posts()
+				w.with(func() { w.intercept = nil })
+				w.stop()
+				w.start()
+				w.pass(10 * time.Minute)
+				if w.posts() != posts {
+					t.Error("it was sent again after its outcome")
+				}
+				if name != "answered in the app" && name != "answered by a companion after a follow-up" && len(w.given) != stored {
+					t.Error("it was stored")
+				}
+			})
+		})
+	}
+}
+
+func TestTerminalAnswerWithoutALogin(t *testing.T) {
+	for name, revoke := range map[string]func(w *world){
+		"signed out": func(w *world) { w.logout() },
+		"revoked": func(w *world) {
+			w.with(func() { w.issued, w.refresh = append(w.issued, "another"), "another" })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			atTheQuestion(t, func(w *world) {
+				w.offline(func() { w.lay(terminalAnswer(entryA)) })
+				w.with(func() { w.requests = nil })
+				revoke(w)
+				w.pass(time.Minute)
+				out := w.outcomeOf(entryA)
+				if out["outcome"] != "refused" || out["reason"] != "signed_out" || w.waits(entryA) {
+					t.Fatalf("outcome %v, waits %v", out, w.waits(entryA))
+				}
+				w.with(func() { w.refresh = "refresh-new" })
+				w.login()
+				w.pass(10 * time.Minute)
+				if len(w.given) != 0 {
+					t.Error("a new sign-in sent an answer the terminal had called lost")
+				}
+			})
+		})
+	}
+}
+
+// The refusal was of a login that somebody replaced while it was on its way.
+func TestTerminalAnswerRefusedForTheLoginBefore(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		signIn := false
+		w.with(func() {
+			w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+				if signIn || !strings.HasSuffix(r.URL.Path, "/answers") {
+					return nil
+				}
+				signIn = true
+				w.must(auth.NewStorage(config.APIURL()).Save(&auth.Tokens{AccessToken: w.issue(), RefreshToken: w.refresh}))
+				return problem(403, "mfa-session-confirmation-required", nil)
+			}
+		})
+		w.lay(terminalAnswer(entryA))
+		w.pass(10 * time.Second)
+		if !signIn || len(w.given) != 1 || w.waits(entryA) || w.outcomeOf(entryA) != nil {
+			t.Errorf("stored %d, waits %v, outcome %v", len(w.given), w.waits(entryA), w.outcomeOf(entryA))
+		}
+	})
+}
+
+// The outcome was written, then the machine stopped. The terminal said what it
+// says, so the answer must not count after all.
+func TestStopBetweenOutcomeAndDeletion(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.stop()
+		w.lay(terminalAnswer(entryA))
+		out := map[string]any{
+			"outcome": "refused", "reason": "signed_out", "answered_from": nil, "question_key": theKey,
+			"question_id": "W7", "companion_name": "Ada", "at": stamp(time.Now()),
+		}
+		w.must(ReplaceFile(w.files.outcome(entryA), []byte(mustJSON(out)), true))
+		w.start()
+		w.pass(time.Minute)
+		if len(w.given) != 0 || w.waits(entryA) || w.outcomeOf(entryA) == nil {
+			t.Errorf("stored %d, waits %v, outcome %v", len(w.given), w.waits(entryA), w.outcomeOf(entryA))
+		}
+	})
+}
+
+func TestUnreadableOutcomeHoldsItsAnswerBack(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.stop()
+		w.lay(terminalAnswer(entryA))
+		w.must(ReplaceFile(w.files.outcome(entryA), []byte(`{"outco`), false))
+		w.start()
+		w.pass(time.Minute)
+		if len(w.given) != 0 || !w.waits(entryA) || w.logs("cannot be read; the answer stays") != 1 {
+			t.Errorf("stored %d, waits %v", len(w.given), w.waits(entryA))
+		}
+	})
+}
+
+// Board, outcome, deletion: as long as one of them fails, the next does not come.
+func TestOrderOfAnOutcome(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("no such folder there")
+	}
+	atTheQuestion(t, func(w *world) {
+		w.with(func() {
+			w.ask(theKey, "ship both?", laterAt)
+			w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+				if strings.HasSuffix(r.URL.Path, "/state") {
+					return problem(500, "internal", nil)
+				}
+				return nil
+			}
+		})
+		w.lay(terminalAnswer(entryA))
+		w.must(os.Chmod(w.files.terminalAnswers(), 0o500)) //nolint:gosec // a folder
+		w.pass(time.Minute)
+		if !w.waits(entryA) {
+			t.Fatal("deleted without the board's new state")
+		}
+		w.with(func() { w.intercept = nil })
+		w.pass(maxPause)
+		if ask, _ := w.boardAsk(); ask != "ship both?" || !w.waits(entryA) {
+			t.Fatalf("the board says %q; the answer waits %v without an outcome", ask, w.waits(entryA))
+		}
+		w.must(os.Chmod(w.files.terminalAnswers(), 0o700)) //nolint:gosec // a folder
+		w.pass(maxPause)
+		if w.outcomeOf(entryA)["outcome"] != "changed" || w.waits(entryA) {
+			t.Errorf("outcome %v, waits %v", w.outcomeOf(entryA), w.waits(entryA))
+		}
+	})
+}
+
+// weside has the answer; a login lost after that does not make it one that did
+// not arrive.
+func TestStoredTerminalAnswerIsNotCalledRefused(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.with(func() {
+			w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+				if strings.HasSuffix(r.URL.Path, "/state") {
+					return problem(500, "internal", nil)
+				}
+				return nil
+			}
+		})
+		w.lay(terminalAnswer(entryA))
+		w.pass(3 * time.Second)
+		if len(w.given) != 1 {
+			t.Fatal("not stored")
+		}
+		w.logout()
+		w.pass(maxPause)
+		if w.outcomeOf(entryA) != nil || w.waits(entryA) {
+			t.Errorf("outcome %v, waits %v", w.outcomeOf(entryA), w.waits(entryA))
+		}
+	})
+}
+
+// Neither a move of the board nor a refused document nor none at all holds an
+// answer up.
+func TestTerminalAnswerBesideTheBatch(t *testing.T) {
+	for name, trouble := range map[string]func(w *world){
+		"moved": func(w *world) {
+			w.with(func() { w.owner, w.rev, w.movedAt = otherID, 0, "2000-01-01T10:00:00Z" })
+		},
+		"refused": func(w *world) {
+			w.with(func() {
+				w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+					if strings.HasSuffix(r.URL.Path, "/batches") {
+						return problem(422, "validation-error", map[string]any{"place": nil, "field": "items"})
+					}
+					return nil
+				}
+			})
+			w.write(w.newDoc(session("a", "idle")))
+		},
+		"no document": func(w *world) { w.must(os.Remove(w.files.document())) },
+		"unknown version": func(w *world) {
+			d := w.newDoc()
+			d["schema_version"] = 99
+			w.write(d)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			atTheQuestion(t, func(w *world) {
+				trouble(w)
+				w.pass(2 * time.Minute)
+				batches := len(w.sent())
+				w.lay(terminalAnswer(entryA))
+				w.pass(5 * time.Second)
+				_, state := w.boardAsk()
+				if len(w.given) != 1 || w.waits(entryA) || state != "answered" {
+					t.Errorf("stored %d, waits %v, board %q", len(w.given), w.waits(entryA), state)
+				}
+				if name == "moved" {
+					w.pass(10 * time.Minute)
+					if b := w.boardFile(); len(w.sent()) != batches || b.Reason == nil || b.Reason.Code != ReasonOtherMachine {
+						t.Errorf("%d batches after the move, reason %+v", len(w.sent())-batches, b.Reason)
+					}
+				}
+			})
+		})
+	}
+}
+
+// The outcome could not be written while the login was gone. Then nobody was told
+// that the answer is lost, and the new login sends it.
+func TestTerminalAnswerRefusedButNotTold(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("no such folder there")
+	}
+	atTheQuestion(t, func(w *world) {
+		w.logout()
+		w.lay(terminalAnswer(entryA))
+		w.must(os.Chmod(w.files.terminalAnswers(), 0o500)) //nolint:gosec // a folder
+		w.pass(time.Minute)
+		w.login()
+		w.must(os.Chmod(w.files.terminalAnswers(), 0o700)) //nolint:gosec // a folder
+		w.pass(maxPause)
+		if len(w.given) != 1 || w.waits(entryA) || w.outcomeOf(entryA) != nil {
+			t.Errorf("stored %d, waits %v, outcome %v", len(w.given), w.waits(entryA), w.outcomeOf(entryA))
+		}
+	})
+}
+
+// Another account's login sends nothing and ends nothing, not even when that
+// login is itself no longer good.
+func TestTerminalAnswerWaitsForItsAccount(t *testing.T) {
+	for _, revoked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("revoked %v", revoked), func(t *testing.T) {
+			atTheQuestion(t, func(w *world) {
+				w.with(func() { w.account = "account-two" })
+				w.login()
+				if revoked {
+					w.with(func() { w.refresh = "gone" })
+				}
+				w.lay(terminalAnswer(entryA))
+				w.pass(65 * time.Minute) // past the token's end
+				if w.posts() != 0 || !w.waits(entryA) || w.outcomeOf(entryA) != nil {
+					t.Fatalf("%d posts, waits %v, outcome %v", w.posts(), w.waits(entryA), w.outcomeOf(entryA))
+				}
+				w.with(func() { w.account = "account-one" })
+				w.login()
+				w.pass(5 * time.Second)
+				if len(w.given) != 1 || w.waits(entryA) {
+					t.Errorf("stored %d, waits %v", len(w.given), w.waits(entryA))
+				}
+			})
+		})
+	}
+}
+
+func TestTerminalAnswerFilesThatAreNotSent(t *testing.T) {
+	whole := func(change func(map[string]any)) string {
+		a := terminalAnswer(entryA)
+		change(a)
+		return mustJSON(a)
+	}
+	atTheQuestion(t, func(w *world) {
+		for name, content := range map[string]string{
+			"half written":     whole(func(map[string]any) {})[:90],
+			"empty":            "",
+			"another's id":     whole(func(a map[string]any) { a["client_answer_id"] = entryB }),
+			"no question":      whole(func(a map[string]any) { delete(a, "question_key") }),
+			"a dot":            whole(func(a map[string]any) { a["question_key"] = "." }),
+			"two dots":         whole(func(a map[string]any) { a["question_key"] = ".." }),
+			"no kind":          whole(func(a map[string]any) { delete(a, "kind") }),
+			"no zone":          whole(func(a map[string]any) { a["answered_at"] = "2000-01-01T10:00:00" }),
+			"a list of things": "[]",
+		} {
+			w.must(ReplaceFile(w.files.terminalAnswer(entryA), []byte(content), false))
+			w.pass(5 * time.Second)
+			if w.posts() != 0 || !w.waits(entryA) || w.outcomeOf(entryA) != nil {
+				t.Errorf("%s: %d posts, waits %v", name, w.posts(), w.waits(entryA))
+			}
+		}
+		stranger := filepath.Join(w.files.terminalAnswers(), "notes.json")
+		w.must(ReplaceFile(stranger, []byte(whole(func(a map[string]any) { a["client_answer_id"] = "notes" })), false))
+		w.pass(5 * time.Second)
+		if w.posts() != 0 || !exists(stranger) {
+			t.Error("a file without an id for a name was taken")
+		}
+		w.lay(terminalAnswer(entryA)) // now it is whole
+		w.pass(5 * time.Second)
+		if len(w.given) != 1 {
+			t.Error("the whole file was not sent")
+		}
+	})
+}
+
+// weside has the answer and its file cannot be deleted: that must not turn into a
+// request a second.
+func TestTerminalAnswerThatCannotBeDeleted(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("no such folder there")
+	}
+	atTheQuestion(t, func(w *world) {
+		w.lay(terminalAnswer(entryA))
+		w.must(os.Chmod(w.files.terminalAnswers(), 0o500)) //nolint:gosec // a folder
+		w.pass(10 * time.Minute)
+		before := w.requested()
+		w.pass(10 * time.Minute)
+		if n := w.requested() - before; len(w.given) != 1 || n > 30 {
+			t.Errorf("%d requests in ten minutes, stored %d times", n, len(w.given))
+		}
+		w.must(os.Chmod(w.files.terminalAnswers(), 0o700)) //nolint:gosec // a folder
+		w.pass(maxPause)
+		if w.waits(entryA) || w.outcomeOf(entryA) != nil || len(w.given) != 1 {
+			t.Errorf("waits %v, stored %d times", w.waits(entryA), len(w.given))
+		}
+	})
+}
+
+// What is no word of weside's on the answer ends nothing, and waits as asked.
+func TestTerminalAnswerIsTriedAgain(t *testing.T) {
+	bare := func(status int) *http.Response { return reply(status, "<html>a proxy</html>") }
+	for name, trouble := range map[string]func() *http.Response{
+		"500":           func() *http.Response { return problem(500, "internal", nil) },
+		"429":           func() *http.Response { return problem(429, "rate-limit-exceeded", nil) },
+		"408":           func() *http.Response { return problem(408, "timeout", nil) },
+		"about:blank":   func() *http.Response { return reply(403, map[string]any{"type": "about:blank", "status": 403}) },
+		"401":           func() *http.Response { return problem(401, "not-authenticated", nil) }, // the login can be renewed
+		"a proxy":       func() *http.Response { return bare(403) },
+		"factor unread": func() *http.Response { return problem(403, "mfa-required", nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			atTheQuestion(t, func(w *world) {
+				down := true
+				w.with(func() {
+					w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+						if down && strings.HasSuffix(r.URL.Path, "/answers") {
+							return trouble()
+						}
+						return nil
+					}
+				})
+				w.lay(terminalAnswer(entryA))
+				w.pass(30 * time.Minute)
+				if n := w.posts(); n < 5 || n > 20 {
+					t.Errorf("%d tries in half an hour", n)
+				}
+				w.with(func() { down = false })
+				w.pass(maxPause)
+				if len(w.given) != 1 || w.waits(entryA) || w.outcomeOf(entryA) != nil {
+					t.Errorf("stored %d, waits %v, outcome %v", len(w.given), w.waits(entryA), w.outcomeOf(entryA))
+				}
+			})
+		})
+	}
+}
+
+// One answer weside stumbles over keeps no other question's from going, and two
+// to one question go in the order they were given.
+func TestTerminalAnswersDoNotWaitForEachOther(t *testing.T) {
+	const entryC = "33333333-3333-4333-8333-333333333333"
+	atTheQuestion(t, func(w *world) {
+		w.offline(func() {
+			w.with(func() {
+				w.ask("weside:8", "and this?", seenAt)
+				w.intercept = func(_ *http.Request, body map[string]any) *http.Response {
+					if body["client_answer_id"] == entryA {
+						return problem(500, "internal", nil)
+					}
+					return nil
+				}
+			})
+			w.lay(terminalAnswer(entryA))
+			first, second := terminalAnswer(entryC), terminalAnswer(entryB)
+			first["question_key"], first["kind"] = "weside:8", "followup"
+			second["question_key"] = "weside:8"
+			w.lay(first)
+			w.pass(2 * time.Second)
+			second["answered_at"] = stamp(time.Now())
+			w.lay(second)
+		})
+		w.pass(maxPause)
+		got := []any{}
+		for _, a := range w.given {
+			got = append(got, a["client_answer_id"], a["result"])
+		}
+		if want := []any{entryC, "applied", entryB, "applied"}; !slices.Equal(got, want) {
+			t.Errorf("stored %v, want %v", got, want)
+		}
+		if !w.waits(entryA) {
+			t.Error("the other one is gone")
+		}
+	})
+}
+
+// A question weside stumbles over has a pause of its own, however long it grew.
+func TestTerminalAnswerDoesNotWaitOutAnothersPause(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.with(func() {
+			w.ask("weside:8", "and this?", seenAt)
+			w.intercept = func(_ *http.Request, body map[string]any) *http.Response {
+				if body["client_answer_id"] == entryA {
+					return problem(500, "internal", nil)
+				}
+				return nil
+			}
+		})
+		w.lay(terminalAnswer(entryA))
+		w.pass(30 * time.Minute)
+		other := terminalAnswer(entryB)
+		other["question_key"] = "weside:8"
+		w.lay(other)
+		w.pass(2 * time.Second)
+		if len(w.given) != 1 || w.waits(entryB) {
+			t.Error("it waits for the other question's pause")
+		}
+	})
+}
+
+// Taken back while the one before it was on its way.
+func TestTerminalAnswerTakenBackIsNotSent(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.stop()
+		w.with(func() {
+			w.ask("weside:8", "and this?", seenAt)
+			w.intercept = func(_ *http.Request, body map[string]any) *http.Response {
+				if body["client_answer_id"] == entryA {
+					w.must(os.Remove(w.files.terminalAnswer(entryB)))
+				}
+				return nil
+			}
+		})
+		second := terminalAnswer(entryB)
+		second["question_key"] = "weside:8"
+		w.lay(terminalAnswer(entryA))
+		w.lay(second)
+		w.start()
+		w.pass(time.Minute)
+		if len(w.given) != 1 {
+			t.Errorf("%d answers stored, want the first alone", len(w.given))
+		}
+	})
+}
+
+// Both were given offline. The second does not end the word on the first, which
+// nobody can have read before it was written.
+func TestOutcomeOutlivesAnAnswerGivenBeforeIt(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.offline(func() {
+			w.lay(terminalAnswer(entryA))
+			w.pass(2 * time.Second)
+			second := terminalAnswer(entryB)
+			second["kind"] = "followup"
+			w.lay(second)
+			w.with(func() { w.ask(theKey, "ship both?", laterAt) })
+		})
+		w.pass(time.Minute)
+		if len(w.given) != 1 || w.waits(entryA) || w.outcomeOf(entryA)["outcome"] != "changed" {
+			t.Errorf("stored %d, outcome of the first %v", len(w.given), w.outcomeOf(entryA))
+		}
+	})
+}
+
+// The board says closed before the answer is refused: the terminal still has to
+// see that it did not arrive.
+func TestOutcomeOfAClosedQuestionStandsForADay(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.with(func() { w.end(theKey, "answered") })
+		w.pass(90 * time.Second)
+		w.logout()
+		w.lay(terminalAnswer(entryA))
+		w.pass(time.Hour)
+		if w.outcomeOf(entryA)["reason"] != "signed_out" {
+			t.Errorf("outcome %v", w.outcomeOf(entryA))
+		}
+	})
+}
+
+// A slow server holds the stream up for one time limit, not for one a request.
+// What is left out is who answered instead, never the outcome.
+func TestSlowServerHoldsTheStreamUpOnlyOnce(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.with(func() {
+			w.give(theKey, "app", map[string]any{"kind": "deny", "client_answer_id": "x"})
+			w.slow = func(r *http.Request) time.Duration {
+				if strings.Contains(r.URL.Path, "/questions") {
+					return 10 * time.Second
+				}
+				return 0
+			}
+			w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+				if strings.HasSuffix(r.URL.Path, "/questions") {
+					return reply(200, map[string]any{"questions": []any{}, "closed_before": "older"})
+				}
+				return nil
+			}
+		})
+		w.lay(terminalAnswer(entryA))
+		w.pass(2 * time.Second)
+		w.with(func() { w.entries = append(w.entries, entry(entryB)) })
+		w.pass(settleTime + 3*time.Second)
+		if !exists(w.files.entry(entryB)) {
+			t.Error("the stream is not read")
+		}
+		out := w.outcomeOf(entryA)
+		if from, there := out["answered_from"]; out["outcome"] != "superseded" || from != nil || !there || w.waits(entryA) {
+			t.Errorf("outcome %v, waits %v", out, w.waits(entryA))
+		}
+		if _, state := w.boardAsk(); state != "answered" || w.posts() != 1 || len(w.given) != 2 {
+			t.Errorf("board says %q; %d posts, %d stored", state, w.posts(), len(w.given))
+		}
+	})
+}
+
+// The time is over after weside stored the answer and before the board is read:
+// it is not sent again and not called refused.
+func TestTimeOverAfterTheAnswerIsStored(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.with(func() {
+			w.slow = func(r *http.Request) time.Duration {
+				if strings.HasSuffix(r.URL.Path, "/answers") || strings.HasSuffix(r.URL.Path, "/state") {
+					return 20 * time.Second
+				}
+				return 0
+			}
+		})
+		w.lay(terminalAnswer(entryA))
+		w.pass(35 * time.Second)
+		if len(w.given) != 1 || !w.waits(entryA) {
+			t.Fatalf("stored %d, waits %v before the board was read", len(w.given), w.waits(entryA))
+		}
+		w.pass(time.Minute)
+		if w.posts() != 1 || len(w.given) != 1 || w.waits(entryA) || w.outcomeOf(entryA) != nil {
+			t.Errorf("%d posts, stored %d, waits %v, outcome %v", w.posts(), len(w.given), w.waits(entryA), w.outcomeOf(entryA))
+		}
+	})
+}
+
+// The board moved away and back. An answer's look at it already shows the move in
+// the board file; the entry of before is stopped all the same.
+func TestBoardReadForAnAnswerHidesNoMove(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		const movedAt = "2000-01-02T00:00:00Z"
+		w.with(func() { w.entries = append(w.entries, entry(entryA)) })
+		w.pass(16 * time.Second)
+		w.with(func() { w.entries, w.movedAt = nil, movedAt })
+		w.lay(terminalAnswer(entryB))
+		w.pass(2 * time.Second)
+		head, _ := w.boardFile().State["board"].(map[string]any)
+		if head["moved_at"] != movedAt || !exists(w.files.entry(entryA)) {
+			t.Fatalf("moved_at %v, entry there %v: this shows nothing", head["moved_at"], exists(w.files.entry(entryA)))
+		}
+		w.pass(16 * time.Second) // a heartbeat
+		if exists(w.files.entry(entryA)) || !exists(w.files.stoppedEntry(entryA)) {
+			t.Error("the entry of before the move can still be applied")
+		}
+	})
+}
+
+// 429 is said to all: no answer goes before its time is over.
+func TestRetryAfterHoldsEveryTerminalAnswer(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.with(func() {
+			w.ask("weside:8", "and this?", seenAt)
+			w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+				if !strings.HasSuffix(r.URL.Path, "/answers") {
+					return nil
+				}
+				w.intercept = nil
+				resp := problem(429, "rate-limit-exceeded", nil)
+				resp.Header.Set("Retry-After", "120")
+				return resp
+			}
+		})
+		second := terminalAnswer(entryB)
+		second["question_key"] = "weside:8"
+		w.lay(terminalAnswer(entryA))
+		w.pass(2 * time.Second)
+		w.lay(second)
+		w.pass(115 * time.Second)
+		early := w.posts()
+		w.pass(10 * time.Second)
+		if early != 1 || len(w.given) != 2 {
+			t.Errorf("%d posts within Retry-After, %d stored after it", early, len(w.given))
+		}
+	})
+}
+
+// The app answered days ago: the first page no longer holds that question.
+func TestTerminalAnswerLearnsLateWhoAnswered(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.offline(func() {
+			w.lay(terminalAnswer(entryA))
+			w.with(func() {
+				w.give(theKey, "app", map[string]any{"kind": "accept", "client_answer_id": "x"})
+				w.intercept = func(r *http.Request, _ map[string]any) *http.Response {
+					if strings.HasSuffix(r.URL.Path, "/questions") && r.URL.Query().Get("closed_before") != "older +1" {
+						return reply(200, map[string]any{"questions": []any{}, "closed_before": "older +1"})
+					}
+					return nil
+				}
+			})
+		})
+		w.pass(time.Minute)
+		if out := w.outcomeOf(entryA); out["outcome"] != "superseded" || out["answered_from"] != "app" {
+			t.Errorf("outcome %v", out)
+		}
+	})
+}
+
+func TestOutcomesGoWhenTheyAreOver(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		put := func(id, outcome string, age time.Duration) {
+			w.must(ReplaceFile(w.files.outcome(id), []byte(mustJSON(map[string]any{
+				"outcome": outcome, "reason": nil, "answered_from": nil, "question_key": theKey,
+				"question_id": "W7", "companion_name": "Ada", "at": stamp(time.Now().Add(-age)),
+			})), true))
+		}
+		stands := func(id string, want bool) {
+			t.Helper()
+			if exists(w.files.outcome(id)) != want {
+				t.Errorf("the outcome stands: %v, want %v", !want, want)
+			}
+		}
+		put(entryB, "refused", 48*time.Hour)
+		w.pass(30 * time.Second)
+		stands(entryB, true) // the question is still open
+		put(entryA, "superseded", 24*time.Hour-time.Minute)
+		w.pass(30 * time.Second)
+		stands(entryA, true)
+		w.pass(2 * time.Minute)
+		stands(entryA, false)
+		stands(entryB, true)
+		w.with(func() { w.end(theKey, "answered") })
+		w.pass(time.Minute)
+		stands(entryB, false)
+
+		w.with(func() { w.ask(theKey, "ship both?", laterAt) })
+		w.pass(time.Minute)
+		put(entryA, "changed", 0)
+		w.pass(time.Minute)
+		stands(entryA, true)
+		again := terminalAnswer(entryB)
+		again["kind"] = "followup" // leaves the question open
+		w.lay(again)
+		w.pass(5 * time.Second)
+		stands(entryA, false)
+	})
+}
+
+func TestTerminalAnswerFilesArePrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no modes there")
+	}
+	atTheQuestion(t, func(w *world) {
+		w.with(func() { w.end(theKey, "withdrawn") })
+		w.lay(terminalAnswer(entryA))
+		w.pass(5 * time.Second)
+		for path, want := range map[string]os.FileMode{w.files.outcome(entryA): 0o600, w.files.terminalAnswers(): 0o700} {
+			info, err := os.Stat(path)
+			w.must(err)
+			if got := info.Mode().Perm(); got != want {
+				t.Errorf("%s has mode %o, want %o", filepath.Base(path), got, want)
+			}
 		}
 	})
 }

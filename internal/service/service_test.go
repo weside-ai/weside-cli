@@ -592,12 +592,20 @@ func TestANewProgram(t *testing.T) {
 	v := newSupervisor(w.Service, r, crew.Watch(w.registrationFile()), w.logFile())
 	done := make(chan bool, 1)
 	go func() { done <- v.run(t.Context()) }()
-	w.eventually("a carrier", func() bool { return w.runs(circle) })
+	// The carrier here is a script, which its shell opens only after the start: one
+	// replaced before that would be read in its new form.
+	w.eventually("a carrier", func() bool { return w.runs(circle) && w.linesOf("carriers") == 1 })
 	children := []process{w.child(0).Process, w.child(circle).Process}
 	w.script(w.program, "#!/bin/sh\nexit 1\n")
 	time.Sleep(300 * time.Millisecond)
-	if len(done) != 0 || !children[0].alive() || !children[1].alive() {
-		t.Fatal("a program that does not answer took over")
+	log, _ := w.Log()
+	switch {
+	case len(done) != 0:
+		t.Fatalf("a program that does not answer took over\n%s", log)
+	case !children[0].alive():
+		t.Fatalf("the collector ended before the new program answered\n%s", log)
+	case !children[1].alive():
+		t.Fatalf("the carrier ended before the new program answered\n%s", log)
 	}
 	w.script(w.program, strings.Replace(fakeCLI, "1.0.0", "2.0.0", 1))
 	select {

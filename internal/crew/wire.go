@@ -8,6 +8,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"time"
 )
 
 // What weside answers on /api/v2/crew.
@@ -83,6 +84,105 @@ type changesPage struct {
 	More     bool             `json:"more"`
 	Sources  map[string]any   `json:"sources"`
 	Board    map[string]any   `json:"board"`
+}
+
+// given is an answer to a companion's question as the terminal wrote it at the
+// click. What is sent of it stays as raw as it stood there.
+type given struct {
+	id             string
+	ClientAnswerID string          `json:"client_answer_id"`
+	QuestionKey    string          `json:"question_key"`
+	QuestionID     json.RawMessage `json:"question_id"`
+	CompanionName  json.RawMessage `json:"companion_name"`
+	Kind           string          `json:"kind"`
+	Text           json.RawMessage `json:"text"`
+	WrittenAt      json.RawMessage `json:"question_written_at"` // the question's, as it was shown
+	SeenAnswer     json.RawMessage `json:"seen_answer"`
+	AnsweredAt     string          `json:"answered_at"`
+}
+
+// namesQuestion refuses a key that would lead the route's path elsewhere: escaping
+// leaves dots as they are.
+func (g *given) namesQuestion() bool {
+	return g.QuestionKey != "" && g.QuestionKey != "." && g.QuestionKey != ".."
+}
+
+func (g *given) answeredAt() time.Time {
+	at, _ := time.Parse(time.RFC3339, g.AnsweredAt)
+	return at
+}
+
+func (g *given) before(other *given) bool {
+	if n := g.answeredAt().Compare(other.answeredAt()); n != 0 {
+		return n < 0
+	}
+	return g.id < other.id
+}
+
+// body holds no more than weside's route takes: an unknown field refuses the answer.
+func (g *given) body() map[string]any {
+	body := map[string]any{"kind": g.Kind, "client_answer_id": g.ClientAnswerID}
+	for name, value := range map[string]json.RawMessage{
+		"text": g.Text, "question_written_at": g.WrittenAt, "seen_answer": g.SeenAnswer,
+	} {
+		if value != nil {
+			body[name] = value
+		}
+	}
+	return body
+}
+
+const (
+	outcomeSuperseded = "superseded" // weside's word for such an answer too
+	outcomeChanged    = "changed"
+	outcomeWithdrawn  = "withdrawn"
+	outcomeRefused    = "refused"
+)
+
+// outcome says to the terminal why an answer does not count.
+type outcome struct {
+	Outcome       string          `json:"outcome"`
+	Reason        *string         `json:"reason"`        // of refused
+	AnsweredFrom  *string         `json:"answered_from"` // of superseded: the answer that counts
+	QuestionKey   string          `json:"question_key"`
+	QuestionID    json.RawMessage `json:"question_id"`
+	CompanionName json.RawMessage `json:"companion_name"`
+	At            string          `json:"at"`
+}
+
+// untilAnswered reports whether it stands as long as the question is open and
+// has no later answer, however long that is.
+func (o *outcome) untilAnswered() bool {
+	return o.Outcome == outcomeChanged || o.Outcome == outcomeRefused
+}
+
+// questionsPage is one page of the questions with their answers.
+type questionsPage struct {
+	Questions    []answeredQuestion `json:"questions"`
+	ClosedBefore string             `json:"closed_before"` // "" when there are no older ones
+}
+
+type answeredQuestion struct {
+	Key     string `json:"key"`
+	Answers []struct {
+		EntryID        string `json:"entry_id"`
+		ClientAnswerID string `json:"client_answer_id"`
+		Kind           string `json:"kind"`
+		Result         string `json:"result"`
+		AnsweredFrom   string `json:"answered_from"`
+	} `json:"answers"`
+}
+
+// counting says where the answer came from that counts instead of ours: the one
+// weside named, else the one that closed the question.
+func (q *answeredQuestion) counting(ours, named string) *string {
+	for _, a := range q.Answers {
+		closed := a.Result == "applied" && (a.Kind == "accept" || a.Kind == "deny")
+		if a.ClientAnswerID != ours && (named != "" && a.EntryID == named || named == "" && closed) {
+			return &a.AnsweredFrom
+		}
+	}
+	return nil
 }
 
 type heartbeat struct {

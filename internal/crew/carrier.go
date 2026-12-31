@@ -42,9 +42,45 @@
 // meanwhile sees it in the board's moved_at, compared with the one in each file
 // before a stream is opened. Results wait in their files until a batch with
 // them is confirmed, across restarts.
+//
+// # Answers given at the terminal
+//
+// An answer to a companion's question lies in <circle id>.answers/<answer id>.json
+// and goes out on the route the app answers by, not in a batch. It needs a login
+// and nothing else: a refused batch, a moved board and a missing or unknown
+// document do not hold it up. What the carrier keeps to:
+//
+//   - Sent are kind, text, client_answer_id, question_written_at and seen_answer as
+//     they stand in the file, at the click's time. No other field of the file is
+//     sent. weside counts one client_answer_id once.
+//   - Two answers to one question go in the order of answered_at. Those to
+//     different questions do not wait for each other, but for a network, a login
+//     and a 429 that concern all.
+//   - The file goes once weside has the answer, or once <answer id>.outcome.json
+//     says why it does not count: superseded, changed, withdrawn, or refused with
+//     signed_out, second_factor, no_circle or not_taken. First the board file is
+//     brought up to date, then the outcome is written, then the answer is deleted.
+//     An answer that has an outcome is never sent, also after a crash between the
+//     two and when the outcome cannot be read. In the latter case it holds no later
+//     answer to its question up, which then goes before it.
+//   - not_taken is any other 4xx that is weside's own, told by its problem type.
+//     Without weside's type (a proxy), and for 408, 425, 429, 5xx and a second factor
+//     that could not be read, the same answer goes again after growing pauses.
+//   - signed_out is a login that is not there, on this machine or for the sign-in
+//     server. A 401 with a login that can be renewed ends nothing. A login that
+//     cannot be read, and one of another account, keep the answer.
+//   - A file that is not whole, or names no question (nor do "." and ".."), no kind, no time with its
+//     zone or another id than its own, stays and is not sent.
+//   - The carrier also removes the outcomes: superseded and withdrawn after a day,
+//     changed and refused too, but not while the question is open, and at once when
+//     the question gets an answer given after the outcome was written.
+//
+// If weside's reply was lost and the login was taken back before the next try, the
+// outcome says refused although the answer counts.
 package crew
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -55,7 +91,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -116,8 +155,8 @@ func Run(ctx context.Context, opts *Options) error {
 		opts: opts, files: f, board: loadBoardFile(f.board()),
 		events: make(chan event, eventRoom), receipts: map[string]bool{},
 		settled: map[string]bool{}, held: map[string]bool{}, told: map[string]bool{},
-		heldUntil: map[string]time.Time{},
-		program:   Watch(opts.Binary), config: Watch(opts.ConfigFile),
+		heldUntil: map[string]time.Time{}, verdicts: map[string]*verdict{}, waits: map[string]wait{},
+		program: Watch(opts.Binary), config: Watch(opts.ConfigFile),
 	}
 	defer c.streams.Wait()
 	defer c.closeStream()
@@ -132,6 +171,7 @@ func Run(ctx context.Context, opts *Options) error {
 		if done || err != nil || ctx.Err() != nil {
 			return err
 		}
+		c.deliver(ctx)
 	wait:
 		for {
 			select {
@@ -196,6 +236,11 @@ type carrier struct {
 	streams  sync.WaitGroup
 	events   chan event
 
+	// Answers given at the terminal.
+	terminal backoff             // for all of them: network, login, 429
+	waits    map[string]wait     // for one alone
+	verdicts map[string]*verdict // what weside said, not yet told to the terminal
+
 	// Trouble. One pause and one reason per direction, or a working one would
 	// hide the other.
 	in, out       backoff
@@ -238,7 +283,8 @@ func (c *carrier) step(ctx context.Context) (done bool, err error) {
 		if c.final != nil && c.final.Code != ReasonOtherMachine {
 			c.final, c.loginWrong = nil, false
 		}
-		c.in, c.out = backoff{}, backoff{}
+		c.in, c.out, c.terminal = backoff{}, backoff{}, backoff{}
+		clear(c.waits)
 	}
 	c.readDocument()
 	c.readID()
@@ -256,7 +302,7 @@ func (c *carrier) step(ctx context.Context) (done bool, err error) {
 		c.sayOnce("this machine has no id yet; waiting for the crew's collector")
 		return false, nil
 	}
-	if r := c.loginProblem(); r != nil {
+	if r, _ := c.loginProblem(); r != nil {
 		if c.final == nil || c.final.Code != r.Code {
 			return false, c.haltLogin(r)
 		}
@@ -380,22 +426,29 @@ func (c *carrier) released() bool {
 // client returns the client of one request. The login's file is marked before
 // it is made: a login saved while the old one is being refused then counts as
 // new (released).
-//
-// The login is looked at again behind Connect, which may have renewed it and
-// taken its time.
 func (c *carrier) client() (*api.Client, error) {
 	c.login = markOf(c.opts.LoginFile)
+	client, err := c.connect()
+	if err != nil {
+		return nil, err
+	}
+	c.token = client.Token
+	return client, nil
+}
+
+// connect looks at the login again behind Connect, which may have renewed it and
+// taken its time.
+func (c *carrier) connect() (*api.Client, error) {
 	client, err := c.opts.Connect()
 	if err != nil {
 		return nil, err
 	}
-	if r := c.loginProblem(); r != nil {
+	if r, _ := c.loginProblem(); r != nil {
 		return nil, loginError{r}
 	}
 	if c.opts.Account != "" && auth.Account(client.Token) != c.opts.Account {
 		return nil, loginError{otherAccount()}
 	}
-	c.token = client.Token
 	return client, nil
 }
 
@@ -410,18 +463,19 @@ func otherAccount() *Reason {
 
 // loginProblem reads the login that is there now and says why it is not to be
 // used, nil when it is. It is asked at every look and before every request, so
-// a token in memory does not outlive its login. In doubt nothing is sent.
-func (c *carrier) loginProblem() *Reason {
+// a token in memory does not outlive its login. In doubt nothing is sent. gone
+// says that there is no login at all.
+func (c *carrier) loginProblem() (r *Reason, gone bool) {
 	account, err := c.opts.SignedIn()
 	switch {
 	case errors.Is(err, auth.ErrLoginRequired):
-		return &Reason{Code: ReasonLogin, Text: loginGone}
+		return &Reason{Code: ReasonLogin, Text: loginGone}, true
 	case err != nil:
-		return &Reason{Code: ReasonLogin, Text: "the login cannot be read; nothing is sent. If it stays so, run: weside auth login"}
+		return &Reason{Code: ReasonLogin, Text: "the login cannot be read; nothing is sent. If it stays so, run: weside auth login"}, false
 	case c.opts.Account != "" && account != c.opts.Account: // one without a name is another one
-		return otherAccount()
+		return otherAccount(), false
 	}
-	return nil
+	return nil, false
 }
 
 const loginGone = "the login was revoked or is missing; run: weside auth login"
@@ -1072,6 +1126,339 @@ func (c *carrier) refuse(b *batch, answer *api.Error, now time.Time) {
 	// The answer to this question holds the sending up, so not for a field held back alone.
 	c.askAccepts = c.askAccepts || !r.alone
 	c.sayOnce(fmt.Sprintf("weside refused a batch for its content: place %s, field %s", mustJSON(r.place), mustJSON(r.field)))
+}
+
+// --- answers given at the terminal -------------------------------------------------
+
+const (
+	outcomeStands = 24 * time.Hour // of one that nothing else ends
+	questionPages = 20
+	settleTime    = 30 * time.Second // for all requests of one look, as long as one alone may take
+)
+
+// verdict is what became of an answer: an outcome, or stored for outcome "".
+type verdict struct {
+	outcome
+	overtaker string // the answer weside named as the living one
+	asked     bool   // whose answer counts was read
+}
+
+// wait is an answer's own pause and its last try, by which one weside stumbles
+// over goes behind the others.
+type wait struct {
+	backoff
+	tried time.Time
+}
+
+func refusedFor(reason string) *verdict {
+	return &verdict{outcome: outcome{Outcome: outcomeRefused, Reason: &reason}}
+}
+
+// deliver brings at most one of the answers that lie there to its end, within
+// settleTime: its requests must not hold the stream up for long. It ends nothing but itself: a
+// failure here leaves the batches and the stream alone.
+func (c *carrier) deliver(ctx context.Context) {
+	lying, outcomes, unusable, err := c.files.readTerminalAnswers()
+	if err != nil {
+		c.sayOnce("the folder of the terminal's answers cannot be read")
+		return
+	}
+	for _, id := range unusable {
+		c.sayOnce("the terminal's answer " + id + " is not whole; it stays and is not sent")
+	}
+	first := map[string]*given{} // of each question
+	for id, g := range lying {
+		if o, over := outcomes[id]; over {
+			if o == nil {
+				c.sayOnce("the outcome of the terminal's answer " + id + " cannot be read; the answer stays and is not sent")
+				continue
+			}
+			c.discard(id)
+			continue
+		}
+		if old := first[g.QuestionKey]; old == nil || g.before(old) {
+			first[g.QuestionKey] = g
+		}
+	}
+	c.tidy(lying, outcomes)
+	maps.DeleteFunc(c.verdicts, func(id string, _ *verdict) bool { return !exists(c.files.terminalAnswer(id)) })
+	maps.DeleteFunc(c.waits, func(id string, _ wait) bool { return !exists(c.files.terminalAnswer(id)) })
+	due := slices.SortedFunc(maps.Values(first), func(a, b *given) int {
+		if n := c.waits[a.id].tried.Compare(c.waits[b.id].tried); n != 0 {
+			return n
+		}
+		if a.before(b) {
+			return -1
+		}
+		return 1
+	})
+	for _, g := range due {
+		now := time.Now()
+		if !c.terminal.ready(now) {
+			return
+		}
+		own := c.waits[g.id]
+		if !own.ready(now) {
+			continue
+		}
+		problem, gone := c.loginProblem()
+		if problem != nil && !gone {
+			return // another account's or in doubt: it may come back
+		}
+		v := c.verdicts[g.id]
+		if v == nil && gone {
+			v = refusedFor("signed_out")
+		}
+		limited, cancel := context.WithTimeout(ctx, settleTime)
+		err := c.settle(limited, g, v)
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			c.terminal = backoff{}
+			return
+		}
+		var answer *api.Error
+		var atLeast time.Duration
+		isAnswer := errors.As(err, &answer)
+		if isAnswer {
+			atLeast = answer.RetryAfter
+		}
+		if !errors.Is(err, errNotTold) {
+			c.sayOnce("an answer given at the terminal waits: " + passing(err).Text)
+		}
+		own.tried = now
+		ofAll := !isAnswer && !errors.Is(err, errNotTold) ||
+			isAnswer && (answer.StatusCode == http.StatusUnauthorized || answer.StatusCode == http.StatusTooManyRequests)
+		if ofAll {
+			c.waits[g.id] = own
+			c.terminal.fail(time.Now(), atLeast)
+			return
+		}
+		own.fail(time.Now(), atLeast)
+		c.waits[g.id] = own
+		return
+	}
+}
+
+// settle brings one answer to its end, v is nil when weside was not asked yet. An
+// error means to try again. What weside said once is not asked again, but for a
+// refusal of the login: until the terminal is told, a new one may come. When ctx's
+// time is over, only who answered instead stays unsaid; the rest is tried again.
+func (c *carrier) settle(ctx context.Context, g *given, v *verdict) error {
+	if v == nil {
+		var err error
+		if v, err = c.post(ctx, g); err != nil {
+			return err
+		}
+		if v.Reason == nil || *v.Reason != "signed_out" && *v.Reason != "second_factor" {
+			c.verdicts[g.id] = v
+		}
+	}
+	if v.Outcome == outcomeSuperseded && !v.asked {
+		from, err := c.whoseCounts(ctx, g, v.overtaker)
+		if err != nil && c.lasting(err) == "" && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return err
+		}
+		v.AnsweredFrom, v.asked = from, true
+	}
+	if v.Reason == nil || *v.Reason == "not_taken" { // the others stand in the way of reading too
+		// Not to be had for good, it would only keep the verdict from being told.
+		if err := c.refreshBoard(ctx); err != nil && c.lasting(err) == "" {
+			return err
+		}
+	}
+	if v.Outcome != "" {
+		v.At, v.QuestionKey, v.QuestionID, v.CompanionName = stamp(time.Now()), g.QuestionKey, g.QuestionID, g.CompanionName
+		if err := ReplaceFile(c.files.outcome(g.id), []byte(mustJSON(v.outcome)), true); err != nil {
+			c.sayOnce("the outcome of the terminal's answer " + g.id + " cannot be written")
+			return errNotTold
+		}
+	}
+	if !c.discard(g.id) {
+		return errNotTold
+	}
+	c.opts.Log("the terminal's answer " + g.id + ": " + cmp.Or(v.Outcome, "stored"))
+	return nil
+}
+
+var errNotTold = errors.New("a file could not be written")
+
+// discard deletes an answer that is done. One that cannot be deleted now is met
+// again at the next look, with its outcome or its verdict.
+func (c *carrier) discard(id string) bool {
+	if err := c.files.dropTerminalAnswer(id); err != nil {
+		c.sayOnce("the terminal's answer " + id + " cannot be deleted")
+		return false
+	}
+	delete(c.verdicts, id)
+	delete(c.waits, id)
+	return true
+}
+
+// post sends an answer and reads what weside says to it.
+func (c *carrier) post(ctx context.Context, g *given) (*verdict, error) {
+	var reply struct {
+		ClientAnswerID string `json:"client_answer_id"`
+		Result         string `json:"result"`
+	}
+	login := markOf(c.opts.LoginFile)
+	err := c.request(func(client *api.Client) error {
+		return client.Post(ctx, c.path("/questions/"+url.PathEscape(g.QuestionKey)+"/answers"), g.body(), &reply)
+	})
+	var answer *api.Error
+	errors.As(err, &answer)
+	switch {
+	case err == nil && reply.ClientAnswerID != g.id:
+		return nil, errors.New("an answer that is not to this one") // not weside's word, a proxy's perhaps
+	case err == nil && reply.Result == outcomeSuperseded:
+		return &verdict{outcome: outcome{Outcome: outcomeSuperseded}}, nil
+	case err == nil:
+		return &verdict{}, nil
+	case api.HasType(err, "crew-answer-overtaken"):
+		v := &verdict{outcome: outcome{Outcome: outcomeSuperseded}}
+		_ = json.Unmarshal(answer.Extensions["entry_id"], &v.overtaker)
+		return v, nil
+	case api.HasType(err, "crew-question-changed"):
+		return &verdict{outcome: outcome{Outcome: outcomeChanged}}, nil
+	case api.HasType(err, "crew-question-not-answerable") && string(answer.Extensions["answerable"]) == `"closed"`:
+		return &verdict{outcome: outcome{Outcome: outcomeWithdrawn}}, nil
+	}
+	reason := c.lasting(err)
+	if reason == "" || (reason == "signed_out" || reason == "second_factor") && !markOf(c.opts.LoginFile).same(login) {
+		return nil, err // or said of a login that was replaced meanwhile
+	}
+	return refusedFor(reason), nil
+}
+
+// lasting names what no repetition repairs, "" for what one may.
+func (c *carrier) lasting(err error) string {
+	var answer *api.Error
+	switch {
+	case errors.Is(err, auth.ErrLoginRequired):
+		return "signed_out"
+	case api.IsSecondFactorRefusal(err):
+		return "second_factor"
+	case api.HasType(err, "circle-not-found", "crew-default-circle"):
+		return "no_circle"
+	case !errors.As(err, &answer), !strings.Contains(answer.Type, "/errors/"), // a proxy's
+		answer.StatusCode < 400, answer.StatusCode >= 500,
+		api.HasType(err, "mfa-required"): // the factor could not be read
+		return ""
+	}
+	switch answer.StatusCode {
+	case http.StatusUnauthorized, http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
+		return ""
+	}
+	return "not_taken"
+}
+
+// request does one request with the login of now. A 401 is met with a renewed
+// token at the next try. Only a renewal that is refused says that the login is
+// gone: an answer thrown away does not come back when weside takes the login again.
+func (c *carrier) request(do func(*api.Client) error) error {
+	client, err := c.connect()
+	if err != nil {
+		return err
+	}
+	err = do(client)
+	var answer *api.Error
+	if errors.As(err, &answer) && answer.StatusCode == http.StatusUnauthorized {
+		if renewal := c.opts.Renew(client.Token); renewal != nil {
+			return renewal
+		}
+	}
+	return err
+}
+
+// whoseCounts reads where the answer came from that counts instead of ours, nil
+// when weside no longer says it.
+func (c *carrier) whoseCounts(ctx context.Context, g *given, overtaker string) (*string, error) {
+	path := c.path("/questions")
+	for range questionPages {
+		var page questionsPage
+		if err := c.request(func(client *api.Client) error { return client.Get(ctx, path, &page) }); err != nil {
+			return nil, err
+		}
+		for _, q := range page.Questions {
+			if q.Key == g.QuestionKey {
+				return q.counting(g.id, overtaker), nil
+			}
+		}
+		if page.ClosedBefore == "" {
+			break
+		}
+		path = c.path("/questions?closed_before=" + url.QueryEscape(page.ClosedBefore))
+	}
+	return nil, nil
+}
+
+// refreshBoard writes the board's state of now into the board file. Our place in
+// the log stays where it is: the rows behind it are applied once more by follow,
+// which also has to see a move in them. So the board's head is not adopted here:
+// c.movedAt stays the old one until follow or sync stops the entries of before.
+func (c *carrier) refreshBoard(ctx context.Context) error {
+	var state map[string]any
+	if err := c.request(func(client *api.Client) error { return client.Get(ctx, c.path("/state"), &state) }); err != nil {
+		return err
+	}
+	if state == nil {
+		return errors.New("an empty state")
+	}
+	c.board.State = state
+	c.confirmRead()
+	if err := c.publish(); err != nil || c.dirty {
+		c.dirty = true // Run writes it again, and ends if that fails
+		return errNotTold
+	}
+	return nil
+}
+
+// tidy removes the outcomes that are over. One the person cannot have seen yet
+// stands: an answer given before it was written does not end it, nor does a
+// question that is closed already. An at that cannot be read counts as long ago;
+// only the carrier writes it.
+func (c *carrier) tidy(lying map[string]*given, outcomes map[string]*outcome) {
+	for id, o := range outcomes {
+		if o == nil {
+			continue
+		}
+		at, _ := time.Parse(time.RFC3339, o.At)
+		over := time.Since(at) >= outcomeStands
+		if o.untilAnswered() {
+			over = over && c.board.State != nil && c.questionState(o.QuestionKey) != "open"
+			for other, g := range lying {
+				over = over || other != id && g.QuestionKey == o.QuestionKey && g.answeredAt().After(at)
+			}
+		}
+		if over {
+			c.dropOutcome(id)
+		}
+	}
+}
+
+// dropOutcome waits for the answer to go first: without its outcome it would be
+// sent.
+func (c *carrier) dropOutcome(id string) {
+	if exists(c.files.terminalAnswer(id)) {
+		return
+	}
+	if err := os.Remove(c.files.outcome(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		c.sayOnce("an outcome that is over cannot be deleted")
+	}
+}
+
+// questionState is a question's state on the board as last read, "" for one that
+// is not on it.
+func (c *carrier) questionState(key string) string {
+	for _, it := range objects(c.board.State["items"]) {
+		if it["kind"] == "question" && it["key"] == key {
+			facts, _ := it["facts"].(map[string]any)
+			return str(facts["state"])
+		}
+	}
+	return ""
 }
 
 // --- trouble ---------------------------------------------------------------------

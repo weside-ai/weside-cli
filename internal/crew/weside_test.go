@@ -57,6 +57,7 @@ type weside struct {
 	log     []map[string]any
 	entries []map[string]any // waiting for a receipt
 	results map[string]any
+	given   []map[string]any // answers to companions' questions, oldest first
 
 	batches  []sentBatch
 	requests []string      // "METHOD path", in order
@@ -67,6 +68,7 @@ type weside struct {
 
 	intercept func(r *http.Request, body map[string]any) *http.Response // nil answer: go on
 	netErr    error
+	slow      func(r *http.Request) time.Duration // before weside looks at a request
 
 	refresh   string // the one valid refresh token
 	issued    []string
@@ -102,6 +104,16 @@ func (w *weside) RoundTrip(r *http.Request) (*http.Response, error) {
 		return w.token(r)
 	}
 	w.mu.Lock()
+	slow := w.slow
+	w.mu.Unlock()
+	if slow != nil {
+		select {
+		case <-time.After(slow(r)):
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+	}
+	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.requests = append(w.requests, r.Method+" "+r.URL.Path)
 	if w.netErr != nil {
@@ -132,6 +144,11 @@ func (w *weside) RoundTrip(r *http.Request) (*http.Response, error) {
 		return w.store(body), nil
 	case "GET /41/stream":
 		return w.openStream(r)
+	case "GET /41/questions":
+		return w.questions(r.URL.Query().Get("closed_before")), nil
+	}
+	if key, ok := strings.CutPrefix(r.URL.Path, "/api/v2/crew/41/questions/"); ok && r.Method == http.MethodPost {
+		return w.answer(strings.TrimSuffix(key, "/answers"), body), nil
 	}
 	w.t.Errorf("unexpected request %s %s", r.Method, r.URL)
 	return problem(404, "not-found", nil), nil
@@ -301,6 +318,90 @@ func (w *weside) foreign(body map[string]any) (place any, field string) {
 		}
 	}
 	return nil, ""
+}
+
+// ask puts a companion's question on the board, or its new words.
+func (w *weside) ask(key, words, writtenAt string) {
+	w.setQuestion(key, map[string]any{
+		"kind": "question", "key": key, "origin": "weside", "source": nil, "written_at": writtenAt,
+		"facts": map[string]any{"state": "open", "question_id": "W7"}, "text": map[string]any{"ask": words},
+	})
+}
+
+func (w *weside) setQuestion(key string, it map[string]any) {
+	w.items["question/"+key] = it
+	row := maps.Clone(it)
+	row["op"], row["after"], row["text"] = "changed", it["facts"], map[string]any{"after": it["text"]}
+	row["logged_at"] = stamp(time.Now())
+	w.log = append(w.log, row)
+}
+
+// end closes a question as its companion or an answer does.
+func (w *weside) end(key, state string) {
+	it := maps.Clone(w.items["question/"+key])
+	it["facts"] = map[string]any{"state": state, "question_id": "W7"}
+	w.setQuestion(key, it)
+}
+
+// answer is the answer route for a companion's question: a known id gives the
+// stored answer, the first closing answer holds, and it holds only for the words
+// that were seen.
+func (w *weside) answer(key string, body map[string]any) *http.Response {
+	for name := range body {
+		if !slices.Contains([]string{"kind", "text", "client_answer_id", "question_written_at", "seen_answer"}, name) {
+			return problem(422, "validation-error", map[string]any{"place": nil, "field": name})
+		}
+	}
+	for _, a := range w.given {
+		if a["client_answer_id"] == body["client_answer_id"] {
+			return reply(200, a)
+		}
+	}
+	q := w.items["question/"+key]
+	state := "withdrawn"
+	if q != nil {
+		state = str(q["facts"].(map[string]any)["state"])
+	}
+	closes := body["kind"] == "accept" || body["kind"] == "deny"
+	switch {
+	case state == "withdrawn":
+		return problem(409, "crew-question-not-answerable", map[string]any{"answerable": "closed"})
+	case state == "open" && closes && body["question_written_at"] != q["written_at"]:
+		return problem(409, "crew-question-changed", nil)
+	}
+	return reply(200, w.give(key, "cli", body))
+}
+
+// give stores an answer from the terminal or the app.
+func (w *weside) give(key, from string, body map[string]any) map[string]any {
+	a := maps.Clone(body)
+	a["question"], a["answered_from"], a["result"] = key, from, "applied"
+	a["entry_id"] = fmt.Sprintf("99999999-9999-4999-8999-%012d", len(w.given))
+	if str(w.items["question/"+key]["facts"].(map[string]any)["state"]) != "open" {
+		a["result"] = "superseded"
+	} else if body["kind"] == "accept" || body["kind"] == "deny" {
+		w.end(key, "answered")
+	}
+	w.given = append(w.given, a)
+	return a
+}
+
+// questions answers the page with everything. A test that wants older pages
+// intercepts it.
+func (w *weside) questions(string) *http.Response {
+	list := []any{}
+	for _, name := range slices.Sorted(maps.Keys(w.items)) {
+		if key, ok := strings.CutPrefix(name, "question/"); ok {
+			answers := []any{}
+			for _, a := range slices.Backward(w.given) { // newest first
+				if a["question"] == key {
+					answers = append(answers, a)
+				}
+			}
+			list = append(list, map[string]any{"key": key, "answers": answers})
+		}
+	}
+	return reply(200, map[string]any{"board": w.board(), "questions": list, "closed_before": nil})
 }
 
 func (w *weside) openStream(r *http.Request) (*http.Response, error) {
