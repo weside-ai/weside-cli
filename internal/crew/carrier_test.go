@@ -1940,8 +1940,13 @@ func TestWhoGetsMessagesGoesOnlyWhereWesideTakesIt(t *testing.T) {
 				if !tt.taken {
 					return
 				}
+				batches := len(w.sent())
 				d["message_to"] = map[string]any{"name": "Bo"}
 				w.write(d)
+				w.pass(20 * time.Second) // past the gap between two batches
+				if n := len(w.sent()); n != batches {
+					t.Errorf("the change alone sent %d batches", n-batches)
+				}
 				w.pass(2 * time.Minute)
 				w.wantMessageTo(`{"name":"Bo"}`)
 				delete(d, "message_to")
