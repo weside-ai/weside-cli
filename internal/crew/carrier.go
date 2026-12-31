@@ -71,8 +71,8 @@
 //   - A file that is not whole, or names no question, no kind, no time with its
 //     zone or another id than its own, stays and is not sent.
 //   - The carrier also removes the outcomes: superseded and withdrawn after a day,
-//     changed and refused once the question is closed or has a newer answer, or a
-//     day after a question that is no longer on the board.
+//     changed and refused too, but not while the question is open, and at once when
+//     the question gets an answer given after the outcome was written.
 //
 // If weside's reply was lost and the login was taken back before the next try, the
 // outcome says refused although the answer counts.
@@ -1162,7 +1162,6 @@ func (c *carrier) deliver(ctx context.Context) {
 	for _, id := range unusable {
 		c.sayOnce("the terminal's answer " + id + " is not whole; it stays and is not sent")
 	}
-	c.tidy(lying, outcomes)
 	first := map[string]*given{} // of each question
 	for id, g := range lying {
 		if o, over := outcomes[id]; over {
@@ -1177,6 +1176,7 @@ func (c *carrier) deliver(ctx context.Context) {
 			first[g.QuestionKey] = g
 		}
 	}
+	c.tidy(lying, outcomes)
 	due := slices.SortedFunc(maps.Values(first), func(a, b *given) int {
 		if n := c.waits[a.id].tried.Compare(c.waits[b.id].tried); n != 0 {
 			return n
@@ -1205,7 +1205,7 @@ func (c *carrier) deliver(ctx context.Context) {
 		if !exists(c.files.terminalAnswer(g.id)) {
 			continue // taken back while the ones before it were sent
 		}
-		err := c.settle(ctx, g, outcomes)
+		err := c.settle(ctx, g)
 		if ctx.Err() != nil {
 			return
 		}
@@ -1237,7 +1237,7 @@ func (c *carrier) deliver(ctx context.Context) {
 
 // settle brings one answer to its end. An error means to try again; what weside
 // said once is not asked again.
-func (c *carrier) settle(ctx context.Context, g *given, outcomes map[string]*outcome) error {
+func (c *carrier) settle(ctx context.Context, g *given) error {
 	v := c.verdicts[g.id]
 	if v == nil {
 		var err error
@@ -1264,11 +1264,6 @@ func (c *carrier) settle(ctx context.Context, g *given, outcomes map[string]*out
 		if err := ReplaceFile(c.files.outcome(g.id), []byte(mustJSON(v.outcome)), true); err != nil {
 			c.sayOnce("the outcome of the terminal's answer " + g.id + " cannot be written")
 			return errNotTold
-		}
-	}
-	for id, o := range outcomes { // of answers before this one, or it would not be its turn
-		if o != nil && id != g.id && o.QuestionKey == g.QuestionKey && o.untilAnswered() {
-			c.dropOutcome(id)
 		}
 	}
 	if !c.discard(g.id) {
@@ -1409,7 +1404,9 @@ func (c *carrier) refreshBoard(ctx context.Context) error {
 	return nil
 }
 
-// tidy removes the outcomes that are over.
+// tidy removes the outcomes that are over. One the person cannot have seen yet
+// stands: an answer given before it was written does not end it, nor does a
+// question that is closed already.
 func (c *carrier) tidy(lying map[string]*given, outcomes map[string]*outcome) {
 	for id, o := range outcomes {
 		if o == nil {
@@ -1418,12 +1415,7 @@ func (c *carrier) tidy(lying map[string]*given, outcomes map[string]*outcome) {
 		at, _ := time.Parse(time.RFC3339, o.At)
 		over := time.Since(at) >= outcomeStands
 		if o.untilAnswered() {
-			switch state := c.questionState(o.QuestionKey); {
-			case state == "open", state == "" && c.board.State == nil:
-				over = false
-			case state != "":
-				over = true
-			}
+			over = over && c.board.State != nil && c.questionState(o.QuestionKey) != "open"
 			for other, g := range lying {
 				over = over || other != id && g.QuestionKey == o.QuestionKey && g.answeredAt().After(at)
 			}

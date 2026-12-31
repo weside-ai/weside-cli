@@ -2930,9 +2930,9 @@ func TestTerminalAnswerTakenBackIsNotSent(t *testing.T) {
 	})
 }
 
-// Both were given offline. The second leaves the question open and is an answer
-// to it all the same, so the word on the first is over.
-func TestOutcomeGoesWithTheNextAnswer(t *testing.T) {
+// Both were given offline. The second does not end the word on the first, which
+// nobody can have read before it was written.
+func TestOutcomeOutlivesAnAnswerGivenBeforeIt(t *testing.T) {
 	atTheQuestion(t, func(w *world) {
 		w.offline(func() {
 			w.lay(terminalAnswer(entryA))
@@ -2943,8 +2943,23 @@ func TestOutcomeGoesWithTheNextAnswer(t *testing.T) {
 			w.with(func() { w.ask(theKey, "ship both?", laterAt) })
 		})
 		w.pass(time.Minute)
-		if len(w.given) != 1 || w.waits(entryA) || w.outcomeOf(entryA) != nil {
+		if len(w.given) != 1 || w.waits(entryA) || w.outcomeOf(entryA)["outcome"] != "changed" {
 			t.Errorf("stored %d, outcome of the first %v", len(w.given), w.outcomeOf(entryA))
+		}
+	})
+}
+
+// The board says closed before the answer is refused: the terminal still has to
+// see that it did not arrive.
+func TestOutcomeOfAClosedQuestionStandsForADay(t *testing.T) {
+	atTheQuestion(t, func(w *world) {
+		w.with(func() { w.end(theKey, "answered") })
+		w.pass(90 * time.Second)
+		w.logout()
+		w.lay(terminalAnswer(entryA))
+		w.pass(time.Hour)
+		if w.outcomeOf(entryA)["reason"] != "signed_out" {
+			t.Errorf("outcome %v", w.outcomeOf(entryA))
 		}
 	})
 }
@@ -2988,7 +3003,6 @@ func TestOutcomesGoWhenTheyAreOver(t *testing.T) {
 		put(entryB, "refused", 48*time.Hour)
 		w.pass(30 * time.Second)
 		stands(entryB, true) // the question is still open
-		put(entryB, "refused", 0)
 		put(entryA, "superseded", 24*time.Hour-time.Minute)
 		w.pass(30 * time.Second)
 		stands(entryA, true)

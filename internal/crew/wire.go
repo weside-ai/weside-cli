@@ -144,8 +144,8 @@ type outcome struct {
 	At            string          `json:"at"`
 }
 
-// untilAnswered reports whether it stands until the question is closed or
-// answered again, and not for a day.
+// untilAnswered reports whether it stands as long as the question is open and
+// has no later answer, however long that is.
 func (o *outcome) untilAnswered() bool {
 	return o.Outcome == outcomeChanged || o.Outcome == outcomeRefused
 }
