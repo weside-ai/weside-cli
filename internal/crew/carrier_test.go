@@ -996,6 +996,63 @@ func TestOldMachineAppliesNothingAfterAMove(t *testing.T) {
 	})
 }
 
+// What a move meets where a message lies: a file cut short, one that cannot be
+// read for a while, and one whose id is in stopped/ already.
+func TestAMoveKeepsNoTextWhateverLiesThere(t *testing.T) {
+	const marker = "QUOKKA-7319"
+	for name, disturb := range map[string]func(w *world) (repair func()){
+		"cut short": func(w *world) func() {
+			w.must(ReplaceFile(w.files.entry(entryA), []byte(`{"text":"`+marker+`","kind":"mess`), false))
+			return nil
+		},
+		"unreadable": func(w *world) func() {
+			w.must(os.Chmod(w.files.entry(entryA), 0))
+			return func() { w.must(os.Chmod(w.files.entry(entryA), 0o600)) }
+		},
+		"stopped halfway": func(w *world) func() {
+			w.must(ReplaceFile(w.files.stoppedEntry(entryA), []byte(`{"entry_id":"`+entryA+`"}`), false))
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if name == "unreadable" && (runtime.GOOS == "windows" || os.Geteuid() == 0) {
+				t.Skip("no such file there")
+			}
+			inWorld(t, func(w *world) {
+				w.write(w.newDoc(question("q", "open", "")))
+				w.start()
+				message := entry(entryA)
+				message["kind"], message["text"] = "message", marker
+				w.with(func() { w.entries = append(w.entries, message, entry(entryB)) })
+				w.pass(20 * time.Second)
+				repair := disturb(w)
+				w.with(func() { w.owner, w.rev, w.movedAt = otherID, 0, "2000-01-01T00:00:20+00:00" })
+				w.pass(3 * time.Second)
+				if !exists(w.files.stoppedEntry(entryB)) {
+					t.Error("the other entry can still be applied")
+				}
+				if b := w.boardFile(); b.Reason == nil || b.Reason.Code != ReasonOtherMachine {
+					t.Errorf("reason %+v", b.Reason)
+				}
+				if repair != nil {
+					if !exists(w.files.entry(entryA)) || exists(w.files.stoppedEntry(entryA)) {
+						t.Error("the unread entry was moved")
+					}
+					repair()
+					w.pass(3 * time.Second)
+				}
+				kept, err := os.ReadFile(w.files.stoppedEntry(entryA))
+				if want := `{"entry_id":"` + entryA + `"}`; err != nil || string(kept) != want {
+					t.Errorf("kept %s, %v", kept, err)
+				}
+				if exists(w.files.entry(entryA)) || len(w.holding(marker)) != 0 {
+					t.Errorf("the entry is there: %v; the text is in %v", exists(w.files.entry(entryA)), w.holding(marker))
+				}
+			})
+		})
+	}
+}
+
 // AC 24: the refusal alone is enough, with no look at the board in between.
 func TestRefusalOfABatchStopsTheEntries(t *testing.T) {
 	inWorld(t, func(w *world) {

@@ -38,8 +38,8 @@
 // first and the receipt goes out after that, and a failed write ends the
 // process without one. A move of the board ends every entry on weside. The
 // machine that lost the board hears it as a refusal and takes all entries
-// without a result away from the applier (stopped/, where of a message only the
-// id stays). One that was cut off
+// without a result away from the applier (stopped/, where only the id stays of a
+// message and of an entry whose kind cannot be told). One that was cut off
 // meanwhile sees it in the board's moved_at, compared with the one in each file
 // before a stream is opened. Results wait in their files until a batch with
 // them is confirmed, across restarts.
@@ -224,6 +224,7 @@ type carrier struct {
 	settled    map[string]bool      // done; a late repeat of the stream is ignored
 	held       map[string]bool      // answers weside refused, not sent again
 	unread     map[string]bool      // entries whose file could not be read at the last look
+	unstopped  []string             // entries to stop once their file can be read; the board is elsewhere
 
 	// What comes in.
 	board    boardFile
@@ -290,7 +291,7 @@ func (c *carrier) step(ctx context.Context) (done bool, err error) {
 	c.readDocument()
 	c.readID()
 	if c.final != nil && !c.loginWrong && !c.released() {
-		return false, nil
+		return false, c.stopAll(c.unstopped)
 	}
 	if c.doc == nil && c.docProblem == nil {
 		c.withoutDocument()
@@ -403,7 +404,7 @@ func (c *carrier) readID() {
 // restart forgets what weside knows of us, as after a start.
 func (c *carrier) restart() {
 	c.closeStream()
-	c.base, c.revision, c.synced, c.seeded = nil, 0, false, false
+	c.base, c.revision, c.synced, c.seeded, c.unstopped = nil, 0, false, false, nil
 	clear(c.receipts)
 	c.in, c.out = backoff{}, backoff{}
 }
@@ -1550,14 +1551,33 @@ func (c *carrier) boardElsewhere(answer *api.Error) error {
 	if err != nil {
 		return err
 	}
+	ids := []string{}
 	for _, e := range entries {
-		if !e.hasResult {
-			if err := c.stopEntry(e.id); err != nil {
-				return err
-			}
+		ids = append(ids, e.id)
+	}
+	if err := c.halt(r); err != nil {
+		return err
+	}
+	return c.stopAll(ids)
+}
+
+// stopAll stops the entries without a result. One that cannot be read holds no
+// other up and is tried again at the next look.
+func (c *carrier) stopAll(ids []string) error {
+	c.unstopped = nil
+	for _, id := range ids {
+		if exists(c.files.result(id)) {
+			continue
+		}
+		switch err := c.stopEntry(id); {
+		case errors.Is(err, errUnread):
+			c.unstopped = append(c.unstopped, id)
+			c.sayOnce("the file of entry " + id + " cannot be read; it stays and is looked at again")
+		case err != nil:
+			return err
 		}
 	}
-	return c.halt(r)
+	return nil
 }
 
 // haltLogin ends the sending until loginProblem has none.
