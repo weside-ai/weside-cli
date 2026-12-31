@@ -27,11 +27,11 @@ type view struct {
 	sources  map[string]map[string]any
 	readings string // the sources without their times: what counts as a change of them
 	load     *load  // nil: the document has none, or weside takes none
-	// The two command fields as they go out; nil like load. Neither is in the
-	// digest. A change of the reach makes a batch due, one of the offer does not.
-	commands, reach json.RawMessage
-	digest          [sha256.Size]byte
-	kinds           map[string]kindFields // what weside takes
+	// The fields that stand alone as they go out; nil like load. None is in the
+	// digest. A change of the reach makes a batch due, one of the others does not.
+	commands, reach, messageTo json.RawMessage
+	digest                     [sha256.Size]byte
+	kinds                      map[string]kindFields // what weside takes
 }
 
 type viewItem struct {
@@ -74,8 +74,9 @@ func newView(doc *document, a *accepts, leftOut func(string)) *view {
 	}
 	readings := map[string]any{}
 	v.load = newLoad(doc, a, leftOut)
-	v.commands = newCommandField(doc.Commands, fieldCommands, a, leftOut)
-	v.reach = newCommandField(doc.CommandReach, fieldReach, a, leftOut)
+	v.commands = newLoneField(doc.Commands, fieldCommands, a, leftOut)
+	v.reach = newLoneField(doc.CommandReach, fieldReach, a, leftOut)
+	v.messageTo = newLoneField(doc.MessageTo, fieldMessageTo, a, leftOut)
 	for name, source := range doc.Sources {
 		if _, ok := loadSources[name]; ok {
 			continue // goes with the load, and is no news either
@@ -105,21 +106,23 @@ func newView(doc *document, a *accepts, leftOut func(string)) *view {
 	return v
 }
 
-// The two command fields of the batch.
+// The fields of the batch that are held back alone when weside refuses them.
 const (
-	fieldCommands = "commands"
-	fieldReach    = "command_reach"
+	fieldCommands  = "commands"
+	fieldReach     = "command_reach"
+	fieldMessageTo = "message_to"
 )
 
-// commandPaths are the paths inside each command field. A field goes out only
-// when weside names every one of them.
-var commandPaths = map[string][]string{
-	fieldCommands: {fieldCommands},
-	fieldReach:    {fieldReach, fieldReach + ".sessions", fieldReach + ".versions"},
+// lonePaths are the paths inside each lone field. A field goes out only when
+// weside names every one of them.
+var lonePaths = map[string][]string{
+	fieldCommands:  {fieldCommands},
+	fieldReach:     {fieldReach, fieldReach + ".sessions", fieldReach + ".versions"},
+	fieldMessageTo: {fieldMessageTo},
 }
 
-// newCommandField cuts one command field to what weside takes, nil for none.
-func newCommandField(raw json.RawMessage, field string, a *accepts, leftOut func(string)) json.RawMessage {
+// newLoneField cuts one lone field to what weside takes, nil for none.
+func newLoneField(raw json.RawMessage, field string, a *accepts, leftOut func(string)) json.RawMessage {
 	if raw == nil {
 		return nil
 	}
@@ -127,7 +130,7 @@ func newCommandField(raw json.RawMessage, field string, a *accepts, leftOut func
 		leftOut("batch." + field)
 		return nil
 	}
-	for _, path := range commandPaths[field] {
+	for _, path := range lonePaths[field] {
 		if _, named := a.Nested[path]; !named {
 			leftOut("nested." + path)
 			return nil
@@ -359,11 +362,11 @@ type refusal struct {
 	alone bool
 }
 
-// namesCommandField returns the command field the refusal is about, "" for none.
-func (r *refusal) namesCommandField() string {
+// namesLoneField returns the lone field the refusal is about, "" for none.
+func (r *refusal) namesLoneField() string {
 	if r.place == nil {
 		name, _, _ := strings.Cut(str(r.field), ".")
-		if name == fieldCommands || name == fieldReach {
+		if _, lone := lonePaths[name]; lone {
 			return name
 		}
 	}
@@ -385,7 +388,7 @@ func (r *refusal) namesLoad() bool {
 	return ok && loadSources[name] != 0
 }
 
-// ofDocument is false for a refused answer, load or command field, which are
+// ofDocument is false for a refused answer, load or lone field, which are
 // held back alone.
 func (r *refusal) ofDocument() bool { return r.digest != [sha256.Size]byte{} }
 

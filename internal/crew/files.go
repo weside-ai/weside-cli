@@ -180,6 +180,9 @@ type document struct {
 	// one has come. nil: not there, which an empty one is not.
 	Commands     json.RawMessage `json:"commands"`
 	CommandReach json.RawMessage `json:"command_reach"`
+	// MessageTo is who gets the owner's messages. nil: not there, so the machine
+	// takes none; null: the crew has no coordinator.
+	MessageTo json.RawMessage `json:"message_to"`
 }
 
 type item struct {
@@ -300,10 +303,35 @@ func (f files) readAnswer(id string) (answer, error) {
 	return a, nil
 }
 
-// stop takes an entry out of the applier's reach for good.
+var errUnread = errors.New("the entry cannot be read")
+
+// stop takes an entry out of the applier's reach for good. Its file stays in
+// stopped/, so it is known when it comes again; of a message only the id stays,
+// and of one whose kind cannot be told. One that cannot be read is left where it
+// is, with errUnread.
 func (f files) stop(id string) error {
 	if err := os.MkdirAll(f.stopped(), 0o700); err != nil {
 		return err
+	}
+	var held struct {
+		Kind string `json:"kind"`
+	}
+	data, readErr := os.ReadFile(f.entry(id))
+	if errors.Is(readErr, fs.ErrNotExist) {
+		return nil
+	}
+	if readErr != nil {
+		return fmt.Errorf("%w: %w", errUnread, readErr)
+	}
+	if json.Unmarshal(data, &held) != nil || held.Kind == "" || held.Kind == "message" {
+		// The id first: cut off in between, the next look at the entries stops it again.
+		if err := ReplaceFile(f.stoppedEntry(id), []byte(mustJSON(map[string]string{"entry_id": id})), true); err != nil {
+			return err
+		}
+		if err := os.Remove(f.entry(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return syncDir(f.entries())
 	}
 	err := moveDurably(f.entry(id), f.stoppedEntry(id))
 	if errors.Is(err, fs.ErrNotExist) {
