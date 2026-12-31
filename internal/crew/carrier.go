@@ -21,8 +21,8 @@
 //     "not read" goes in its place. After a pause the real one is tried again. If
 //     weside refuses the other one too, batches go without a load until weside, asked
 //     again, still names it as accepted.
-//   - refused for commands or command_reach: that field alone is left out, and
-//     tried again after the same pause.
+//   - refused for commands, command_reach or message_to: that field alone is left
+//     out, and tried again after the same pause.
 //   - network, 429, 5xx: growing pauses up to five minutes. The next send carries the
 //     newest state, so a value overwritten meanwhile is not in weside's history.
 //   - no login any more, or one of another account than the carrier was started
@@ -217,7 +217,7 @@ type carrier struct {
 	lastSent   time.Time
 	refused    *refusal
 	load       loadHold
-	heldUntil  map[string]time.Time // command fields weside refused
+	heldUntil  map[string]time.Time // lone fields weside refused
 	receipts   map[string]bool      // written durably, not yet confirmed to weside
 	settled    map[string]bool      // done; a late repeat of the stream is ignored
 	held       map[string]bool      // answers weside refused, not sent again
@@ -971,7 +971,9 @@ func (c *carrier) body(b *batch, n *news, answers map[string]answer, now time.Ti
 			body["load"] = b.load.value
 			maps.Copy(sources, b.load.sources)
 		}
-		for field, value := range map[string]json.RawMessage{fieldCommands: c.view.commands, fieldReach: c.view.reach} {
+		for field, value := range map[string]json.RawMessage{
+			fieldCommands: c.view.commands, fieldReach: c.view.reach, fieldMessageTo: c.view.messageTo,
+		} {
 			if value != nil && !now.Before(c.heldUntil[field]) {
 				body[field] = value
 			}
@@ -1104,7 +1106,7 @@ func (c *carrier) refuse(b *batch, answer *api.Error, now time.Time) {
 			}
 		}
 	}
-	ofLoad, field := r.namesLoad(), r.namesCommandField()
+	ofLoad, field := r.namesLoad(), r.namesLoneField()
 	r.alone = ofLoad || field != ""
 	carried := b.load != nil // the field held back alone went with this batch
 	if field != "" {

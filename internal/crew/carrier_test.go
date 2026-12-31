@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1735,7 +1736,7 @@ func TestEntryOfAnUnknownKind(t *testing.T) {
 	})
 }
 
-// takeCommands makes weside name of the two command fields those given.
+// takeCommands makes weside name of the lone fields those given.
 func (w *world) takeCommands(version string, fields ...string) {
 	w.with(func() {
 		w.accepts["accepts_version"] = version
@@ -1745,10 +1746,11 @@ func (w *world) takeCommands(version string, fields ...string) {
 		nested["command_reach"] = []string{"sessions", "versions"}
 		nested["command_reach.sessions"] = []string{"id", "name", "workers", "arrived_at"}
 		nested["command_reach.versions"] = []string{"name", "before", "after", "failed"}
+		nested["message_to"] = []string{"name"}
 	})
 }
 
-// withCommands puts an offer and the course of one run into d.
+// withCommands puts an offer, the course of one run and who gets messages into d.
 func withCommands(d doc, offered string, workers int) doc {
 	d["commands"] = []any{map[string]any{
 		"name": offered, "options": []any{}, "reaches": 3, "answered_by": "line", "colour": "red",
@@ -1758,6 +1760,7 @@ func withCommands(d doc, offered string, workers int) doc {
 		"versions": []any{map[string]any{"name": "t", "before": "1", "after": "2", "failed": false, "colour": "red"}},
 		"colour":   "red",
 	}}
+	d["message_to"] = map[string]any{"name": "Ada", "colour": "red"}
 	return d
 }
 
@@ -1795,10 +1798,11 @@ func TestCommandFieldWaitsForEveryInnerPath(t *testing.T) {
 	for path, field := range map[string]string{
 		"commands": "commands", "command_reach": "command_reach",
 		"command_reach.sessions": "command_reach", "command_reach.versions": "command_reach",
+		"message_to": "message_to",
 	} {
 		t.Run(path, func(t *testing.T) {
 			inWorld(t, func(w *world) {
-				w.takeCommands("v1", "commands", "command_reach")
+				w.takeCommands("v1", "commands", "command_reach", "message_to")
 				w.with(func() { delete(w.accepts["nested"].(map[string]any), path) })
 				w.write(withCommands(w.newDoc(session("a", "busy")), "state", 1))
 				w.start()
@@ -1856,10 +1860,11 @@ func TestRefusedCommandFieldHoldsNothingElseBack(t *testing.T) {
 	for _, tt := range []struct{ field, place, other string }{
 		{"commands", "commands.name", "command_reach"},
 		{"command_reach", "command_reach.e1.sessions.workers", "commands"},
+		{"message_to", "message_to.name", "commands"},
 	} {
 		t.Run(tt.field, func(t *testing.T) {
 			inWorld(t, func(w *world) {
-				w.takeCommands("v1", "commands", "command_reach")
+				w.takeCommands("v1", "commands", "command_reach", "message_to")
 				tried, broken := 0, true
 				w.with(func() {
 					w.intercept = func(_ *http.Request, body map[string]any) *http.Response {
@@ -1903,6 +1908,96 @@ func TestRefusedCommandFieldHoldsNothingElseBack(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Who gets the owner's messages: weside tells null (no coordinator) from left out
+// (a machine that takes none), so both arrive as they are.
+func TestWhoGetsMessagesGoesOnlyWhereWesideTakesIt(t *testing.T) {
+	ada := map[string]any{"name": "Ada", "colour": "red"}
+	for _, tt := range []struct {
+		name  string
+		taken bool
+		value any
+		want  string // "": not named
+	}{
+		{"named", true, ada, `{"name":"Ada"}`},
+		{"no coordinator", true, nil, "null"},
+		{"an older weside", false, ada, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			inWorld(t, func(w *world) {
+				if tt.taken {
+					w.takeCommands("v1", "message_to")
+				}
+				d := w.newDoc(session("a", "busy"))
+				d["message_to"] = tt.value
+				w.write(d)
+				w.start()
+				w.wantMessageTo(tt.want)
+				if w.stateOfA() != "busy" {
+					t.Error("the board did not arrive")
+				}
+				if !tt.taken {
+					return
+				}
+				d["message_to"] = map[string]any{"name": "Bo"}
+				w.write(d)
+				w.pass(2 * time.Minute)
+				w.wantMessageTo(`{"name":"Bo"}`)
+				delete(d, "message_to")
+				w.write(d)
+				w.pass(2 * time.Minute)
+				w.wantMessageTo("")
+			})
+		})
+	}
+}
+
+// wantMessageTo checks the last batch; "" wants the field not named.
+func (w *world) wantMessageTo(want string) {
+	w.t.Helper()
+	sent, named := w.last()["message_to"]
+	if named != (want != "") || named && mustJSON(sent) != want {
+		w.t.Errorf("message_to = %s (named %v), want %q", mustJSON(sent), named, want)
+	}
+}
+
+// A message's words lie in its entry file, and in nothing else the carrier
+// writes, says or sends.
+func TestAMessagesTextStaysInItsEntryFile(t *testing.T) {
+	const marker = "QUOKKA-7319"
+	inWorld(t, func(w *world) {
+		w.takeCommands("v1", "message_to")
+		w.write(w.newDoc(session("a", "busy")))
+		w.start()
+		w.with(func() {
+			e := entry(entryA)
+			e["kind"], e["text"], e["sent_from"] = "message", marker, "app"
+			w.entries = append(w.entries, e)
+		})
+		w.pass(time.Minute)
+		file, holders := w.files.entry(entryA), []string{}
+		here := os.DirFS(w.files.dir)
+		w.must(fs.WalkDir(here, ".", func(path string, e fs.DirEntry, err error) error {
+			if err != nil || e.IsDir() {
+				return err
+			}
+			data, err := fs.ReadFile(here, path)
+			if strings.Contains(string(data), marker) {
+				holders = append(holders, filepath.Join(w.files.dir, path))
+			}
+			return err
+		}))
+		if !slices.Equal(holders, []string{file}) {
+			t.Errorf("the text lies in %v, want %s alone", holders, file)
+		}
+		if info, err := os.Stat(file); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+			t.Errorf("the entry file: %v, %v", info, err)
+		}
+		if strings.Contains(strings.Join(w.logged, "\n"), marker) || strings.Contains(mustJSON(w.sent()), marker) {
+			t.Error("the text was said or sent")
+		}
+	})
 }
 
 // AC 11: a sign-out ends the open stream at the next look, not at the next request.

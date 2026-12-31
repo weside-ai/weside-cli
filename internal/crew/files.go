@@ -180,6 +180,9 @@ type document struct {
 	// one has come. nil: not there, which an empty one is not.
 	Commands     json.RawMessage `json:"commands"`
 	CommandReach json.RawMessage `json:"command_reach"`
+	// MessageTo is who gets the owner's messages. nil: not there, so the machine
+	// takes none; null: the crew has no coordinator.
+	MessageTo json.RawMessage `json:"message_to"`
 }
 
 type item struct {
