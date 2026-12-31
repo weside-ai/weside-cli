@@ -38,7 +38,8 @@
 // first and the receipt goes out after that, and a failed write ends the
 // process without one. A move of the board ends every entry on weside. The
 // machine that lost the board hears it as a refusal and takes all entries
-// without a result away from the applier (stopped/). One that was cut off
+// without a result away from the applier (stopped/, where of a message only the
+// id stays). One that was cut off
 // meanwhile sees it in the board's moved_at, compared with the one in each file
 // before a stream is opened. Results wait in their files until a batch with
 // them is confirmed, across restarts.

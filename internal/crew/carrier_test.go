@@ -1,6 +1,7 @@
 package crew
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1967,6 +1968,67 @@ func (w *world) wantMessageTo(want string) {
 	}
 }
 
+// holding names the files of the state directory with text in them.
+func (w *world) holding(text string) (paths []string) {
+	w.t.Helper()
+	here := os.DirFS(w.files.dir)
+	w.must(fs.WalkDir(here, ".", func(path string, e fs.DirEntry, err error) error {
+		if err != nil || e.IsDir() {
+			return err
+		}
+		data, err := fs.ReadFile(here, path)
+		if strings.Contains(string(data), text) {
+			paths = append(paths, filepath.Join(w.files.dir, path))
+		}
+		return err
+	}))
+	return paths
+}
+
+// A move of the board ends a waiting message: its words go, its id stays, so it
+// does not come back. An entry of another kind is kept as it came.
+func TestAMoveLeavesNothingOfAMessageButItsID(t *testing.T) {
+	const marker = "QUOKKA-7319"
+	inWorld(t, func(w *world) {
+		w.write(w.newDoc(question("q", "open", "")))
+		w.start()
+		message := func() map[string]any {
+			e := entry(entryA)
+			e["kind"], e["text"] = "message", marker
+			return e
+		}
+		w.with(func() { w.entries = append(w.entries, message(), entry(entryB)) })
+		w.pass(20 * time.Second)
+		if len(w.holding(marker)) != 1 {
+			t.Fatal("the message did not arrive")
+		}
+		other, err := os.ReadFile(w.files.entry(entryB))
+		w.must(err)
+
+		w.with(func() { w.owner, w.rev, w.movedAt = otherID, 0, "2000-01-01T00:00:20+00:00" })
+		w.pass(3 * time.Second)
+		if held := w.holding(marker); len(held) != 0 {
+			t.Errorf("the text is still in %v", held)
+		}
+		if exists(w.files.entry(entryA)) || !exists(w.files.stoppedEntry(entryA)) {
+			t.Error("the message is not stopped")
+		}
+		if kept, err := os.ReadFile(w.files.stoppedEntry(entryB)); err != nil || !bytes.Equal(kept, other) {
+			t.Errorf("the other entry is kept as %s, %v", kept, err)
+		}
+
+		w.with(func() {
+			w.owner, w.movedAt = ourID, "2000-01-01T04:00:00Z"
+			w.entries = append(w.entries, message())
+		})
+		w.must(WriteID(w.opts.IDFile, ourID))
+		w.pass(time.Minute)
+		if exists(w.files.entry(entryA)) || len(w.holding(marker)) != 0 {
+			t.Error("the stopped message came back")
+		}
+	})
+}
+
 // A message's words lie in its entry file, and in nothing else the carrier
 // writes, says or sends.
 func TestAMessagesTextStaysInItsEntryFile(t *testing.T) {
@@ -1981,19 +2043,8 @@ func TestAMessagesTextStaysInItsEntryFile(t *testing.T) {
 			w.entries = append(w.entries, e)
 		})
 		w.pass(time.Minute)
-		file, holders := w.files.entry(entryA), []string{}
-		here := os.DirFS(w.files.dir)
-		w.must(fs.WalkDir(here, ".", func(path string, e fs.DirEntry, err error) error {
-			if err != nil || e.IsDir() {
-				return err
-			}
-			data, err := fs.ReadFile(here, path)
-			if strings.Contains(string(data), marker) {
-				holders = append(holders, filepath.Join(w.files.dir, path))
-			}
-			return err
-		}))
-		if !slices.Equal(holders, []string{file}) {
+		file := w.files.entry(entryA)
+		if holders := w.holding(marker); !slices.Equal(holders, []string{file}) {
 			t.Errorf("the text lies in %v, want %s alone", holders, file)
 		}
 		if info, err := os.Stat(file); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {

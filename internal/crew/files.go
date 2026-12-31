@@ -303,12 +303,27 @@ func (f files) readAnswer(id string) (answer, error) {
 	return a, nil
 }
 
-// stop takes an entry out of the applier's reach for good.
+// stop takes an entry out of the applier's reach for good. Its file stays in
+// stopped/, so it is known when it comes again; of a message only the id stays.
 func (f files) stop(id string) error {
 	if err := os.MkdirAll(f.stopped(), 0o700); err != nil {
 		return err
 	}
-	err := moveDurably(f.entry(id), f.stoppedEntry(id))
+	var held struct {
+		Kind string `json:"kind"`
+	}
+	data, err := os.ReadFile(f.entry(id))
+	if err == nil && json.Unmarshal(data, &held) == nil && held.Kind == "message" {
+		// The id first: cut off in between, the next look at the entries stops it again.
+		if err := ReplaceFile(f.stoppedEntry(id), []byte(mustJSON(map[string]string{"entry_id": id})), true); err != nil {
+			return err
+		}
+		if err := os.Remove(f.entry(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return syncDir(f.entries())
+	}
+	err = moveDurably(f.entry(id), f.stoppedEntry(id))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
