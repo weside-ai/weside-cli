@@ -68,6 +68,7 @@ type weside struct {
 
 	intercept func(r *http.Request, body map[string]any) *http.Response // nil answer: go on
 	netErr    error
+	slow      func(r *http.Request) time.Duration // before weside looks at a request
 
 	refresh   string // the one valid refresh token
 	issued    []string
@@ -101,6 +102,16 @@ func (w *weside) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	if r.URL.Host == "auth.test" {
 		return w.token(r)
+	}
+	w.mu.Lock()
+	slow := w.slow
+	w.mu.Unlock()
+	if slow != nil {
+		select {
+		case <-time.After(slow(r)):
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
