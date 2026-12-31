@@ -324,8 +324,8 @@ func (f files) drop(id string) error {
 }
 
 // readTerminalAnswers reads the answers given at the terminal and the outcomes
-// beside them, both by the answer's id; an outcome that cannot be read is nil. unusable are the answers that are not
-// whole or do not say what they answer.
+// beside them, both by the answer's id; an outcome that cannot be read is nil.
+// unusable are the answers that are not whole or do not say what they answer.
 func (f files) readTerminalAnswers() (lying map[string]*given, outcomes map[string]*outcome, unusable []string, err error) {
 	listed, err := os.ReadDir(f.terminalAnswers())
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {

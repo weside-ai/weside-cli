@@ -2719,6 +2719,26 @@ func TestTerminalAnswerBesideTheBatch(t *testing.T) {
 	}
 }
 
+// The outcome could not be written while the login was gone. Then nobody was told
+// that the answer is lost, and the new login sends it.
+func TestTerminalAnswerRefusedButNotTold(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("no such folder there")
+	}
+	atTheQuestion(t, func(w *world) {
+		w.logout()
+		w.lay(terminalAnswer(entryA))
+		w.must(os.Chmod(w.files.terminalAnswers(), 0o500)) //nolint:gosec // a folder
+		w.pass(time.Minute)
+		w.login()
+		w.must(os.Chmod(w.files.terminalAnswers(), 0o700)) //nolint:gosec // a folder
+		w.pass(maxPause)
+		if len(w.given) != 1 || w.waits(entryA) || w.outcomeOf(entryA) != nil {
+			t.Errorf("stored %d, waits %v, outcome %v", len(w.given), w.waits(entryA), w.outcomeOf(entryA))
+		}
+	})
+}
+
 // Another account's login sends nothing and ends nothing, not even when that
 // login is itself no longer good.
 func TestTerminalAnswerWaitsForItsAccount(t *testing.T) {

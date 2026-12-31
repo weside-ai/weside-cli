@@ -301,7 +301,7 @@ func (c *carrier) step(ctx context.Context) (done bool, err error) {
 		c.sayOnce("this machine has no id yet; waiting for the crew's collector")
 		return false, nil
 	}
-	if r := c.loginProblem(); r != nil {
+	if r, _ := c.loginProblem(); r != nil {
 		if c.final == nil || c.final.Code != r.Code {
 			return false, c.haltLogin(r)
 		}
@@ -442,7 +442,7 @@ func (c *carrier) connect() (*api.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if r := c.loginProblem(); r != nil {
+	if r, _ := c.loginProblem(); r != nil {
 		return nil, loginError{r}
 	}
 	if c.opts.Account != "" && auth.Account(client.Token) != c.opts.Account {
@@ -462,18 +462,19 @@ func otherAccount() *Reason {
 
 // loginProblem reads the login that is there now and says why it is not to be
 // used, nil when it is. It is asked at every look and before every request, so
-// a token in memory does not outlive its login. In doubt nothing is sent.
-func (c *carrier) loginProblem() *Reason {
+// a token in memory does not outlive its login. In doubt nothing is sent. gone
+// says that there is no login at all.
+func (c *carrier) loginProblem() (r *Reason, gone bool) {
 	account, err := c.opts.SignedIn()
 	switch {
 	case errors.Is(err, auth.ErrLoginRequired):
-		return &Reason{Code: ReasonLogin, Text: loginGone}
+		return &Reason{Code: ReasonLogin, Text: loginGone}, true
 	case err != nil:
-		return &Reason{Code: ReasonLogin, Text: "the login cannot be read; nothing is sent. If it stays so, run: weside auth login"}
+		return &Reason{Code: ReasonLogin, Text: "the login cannot be read; nothing is sent. If it stays so, run: weside auth login"}, false
 	case c.opts.Account != "" && account != c.opts.Account: // one without a name is another one
-		return otherAccount()
+		return otherAccount(), false
 	}
-	return nil
+	return nil, false
 }
 
 const loginGone = "the login was revoked or is missing; run: weside auth login"
@@ -1151,8 +1152,9 @@ func refusedFor(reason string) *verdict {
 	return &verdict{outcome: outcome{Outcome: outcomeRefused, Reason: &reason}}
 }
 
-// deliver sends the answers that lie there, at most one to a question. It ends
-// nothing but itself: a failure here leaves the batches and the stream alone.
+// deliver brings at most one of the answers that lie there to its end: its
+// requests must not hold the stream up for long. It ends nothing but itself: a
+// failure here leaves the batches and the stream alone.
 func (c *carrier) deliver(ctx context.Context) {
 	lying, outcomes, unusable, err := c.files.readTerminalAnswers()
 	if err != nil {
@@ -1177,6 +1179,8 @@ func (c *carrier) deliver(ctx context.Context) {
 		}
 	}
 	c.tidy(lying, outcomes)
+	maps.DeleteFunc(c.verdicts, func(id string, _ *verdict) bool { return !exists(c.files.terminalAnswer(id)) })
+	maps.DeleteFunc(c.waits, func(id string, _ wait) bool { return !exists(c.files.terminalAnswer(id)) })
 	due := slices.SortedFunc(maps.Values(first), func(a, b *given) int {
 		if n := c.waits[a.id].tried.Compare(c.waits[b.id].tried); n != 0 {
 			return n
@@ -1195,23 +1199,21 @@ func (c *carrier) deliver(ctx context.Context) {
 		if !own.ready(now) {
 			continue
 		}
-		problem := c.loginProblem()
-		if problem != nil && problem.Text != loginGone {
+		problem, gone := c.loginProblem()
+		if problem != nil && !gone {
 			return // another account's or in doubt: it may come back
 		}
-		if problem != nil && c.verdicts[g.id] == nil {
-			c.verdicts[g.id] = refusedFor("signed_out")
+		v := c.verdicts[g.id]
+		if v == nil && gone {
+			v = refusedFor("signed_out")
 		}
-		if !exists(c.files.terminalAnswer(g.id)) {
-			continue // taken back while the ones before it were sent
-		}
-		err := c.settle(ctx, g)
+		err := c.settle(ctx, g, v)
 		if ctx.Err() != nil {
 			return
 		}
 		if err == nil {
 			c.terminal = backoff{}
-			continue
+			return
 		}
 		var answer *api.Error
 		var atLeast time.Duration
@@ -1232,19 +1234,22 @@ func (c *carrier) deliver(ctx context.Context) {
 		}
 		own.fail(time.Now(), atLeast)
 		c.waits[g.id] = own
+		return
 	}
 }
 
-// settle brings one answer to its end. An error means to try again; what weside
-// said once is not asked again.
-func (c *carrier) settle(ctx context.Context, g *given) error {
-	v := c.verdicts[g.id]
+// settle brings one answer to its end, v is nil when weside was not asked yet. An
+// error means to try again. What weside said once is not asked again, but for a
+// refusal of the login: until the terminal is told, a new one may come.
+func (c *carrier) settle(ctx context.Context, g *given, v *verdict) error {
 	if v == nil {
 		var err error
 		if v, err = c.post(ctx, g); err != nil {
 			return err
 		}
-		c.verdicts[g.id] = v
+		if v.Reason == nil || *v.Reason != "signed_out" && *v.Reason != "second_factor" {
+			c.verdicts[g.id] = v
+		}
 	}
 	if v.Outcome == outcomeSuperseded && !v.asked {
 		from, err := c.whoseCounts(ctx, g, v.overtaker)
