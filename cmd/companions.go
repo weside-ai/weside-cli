@@ -316,9 +316,6 @@ var companionsUpdateCmd = &cobra.Command{
 				body["tags"] = tags
 			}
 		}
-		if compUpdatePublish {
-			body["is_published"] = true
-		}
 		if compUpdateUnpublish {
 			body["is_published"] = false
 		}
@@ -331,13 +328,20 @@ var companionsUpdateCmd = &cobra.Command{
 			body["system_prompt"] = sp
 		}
 
-		if len(body) == 0 {
+		if len(body) == 0 && !compUpdatePublish {
 			return fmt.Errorf("no fields provided — specify at least one flag to update")
 		}
 
 		var result map[string]any
-		if err := client.Patch(context.Background(), "/companions/"+companionID, body, &result); err != nil {
-			return fmt.Errorf("updating companion: %w", err)
+		if len(body) > 0 {
+			if err := client.Patch(context.Background(), "/companions/"+companionID, body, &result); err != nil {
+				return fmt.Errorf("updating companion: %w", err)
+			}
+		}
+		if compUpdatePublish {
+			if result, err = publishCompanion(client, companionID); err != nil {
+				return err
+			}
 		}
 
 		if IsJSON() {
@@ -348,6 +352,27 @@ var companionsUpdateCmd = &cobra.Command{
 		ui.PrintSuccess("Companion %q updated (ID: %v)", result["name"], result["id"])
 		return nil
 	},
+}
+
+// publishCompanion puts the companion into the catalogue with the texts it
+// has now: the catalogue and every copy show exactly this identity prompt
+// version, personality and short description until the owner publishes again
+// (the server answers 409 when they moved between the read and the confirm).
+func publishCompanion(client *api.Client, companionID string) (map[string]any, error) {
+	var current map[string]any
+	if err := client.Get(context.Background(), "/companions/"+companionID, &current); err != nil {
+		return nil, fmt.Errorf("reading companion before publishing: %w", err)
+	}
+	confirmation := map[string]any{
+		"identity_version":  current["identity_version"],
+		"personality":       current["personality"],
+		"short_description": current["short_description"],
+	}
+	var result map[string]any
+	if err := client.Put(context.Background(), "/companions/"+companionID+"/publication", confirmation, &result); err != nil {
+		return nil, fmt.Errorf("publishing companion: %w", err)
+	}
+	return result, nil
 }
 
 // Delete flags
@@ -661,7 +686,7 @@ func init() {
 	companionsUpdateCmd.Flags().StringVar(&compUpdateShortDescription, "short-description", "", "short description for Experts/Circle")
 	companionsUpdateCmd.Flags().StringVar(&compUpdateCategory, "category", "", "category (e.g. experts, wellness)")
 	companionsUpdateCmd.Flags().StringVar(&compUpdateTags, "tags", "", "comma-separated tags (e.g. 'ai,productivity')")
-	companionsUpdateCmd.Flags().BoolVar(&compUpdatePublish, "publish", false, "publish companion to Experts/Circle")
+	companionsUpdateCmd.Flags().BoolVar(&compUpdatePublish, "publish", false, "publish companion to Experts/Circle with its current identity prompt, personality and short description")
 	companionsUpdateCmd.Flags().BoolVar(&compUpdateUnpublish, "unpublish", false, "unpublish companion from Experts/Circle")
 
 	companionsDeleteCmd.Flags().BoolVarP(&compDeleteYes, "yes", "y", false, "confirm deletion without prompt")
